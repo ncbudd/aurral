@@ -2,7 +2,7 @@ import { Hono, type Context } from "hono";
 import * as v from "valibot";
 import { libraryManager } from "../../../services/libraryManager.ts";
 import { cacheFor, noCache } from "../../../middleware/cacheHeaders.ts";
-import { requireAuth, requirePermission } from "../../../middleware/guards.ts";
+import { requireAuth, requirePermission, requireUserAccount } from "../../../middleware/guards.ts";
 import type { AppEnv } from "../../../middleware/requestUser.ts";
 import { validate } from "../../../middleware/validate.ts";
 import { logger } from "../../../services/logger.ts";
@@ -48,8 +48,38 @@ const monitoredInput = v.object({ monitored: v.optional(v.boolean()) });
 
 const deleteQuery = v.object({ deleteFiles: v.optional(v.string()) });
 
+// PATCH (Hearth 2026-11-30): POST /api/library/vibe {query, size} -> a mix from the library for a phrase
+// ("christmas pop", "classic christmas", "rainy day jazz"), made by the audiomuse-mixer vibe service at the
+// host in VIBE_URL, with the signed-in listener's taste. Read-only: returns song ids, writes nothing.
+// With VIBE_URL unset the mix routes answer 503.
+const VIBE_URL = process.env.VIBE_URL || "";
+
 export default new Hono<AppEnv>()
   .basePath("/library")
+  .post("/vibe", requireAuth, requireUserAccount, async (c) => {
+    const body = (await c.req.json().catch(() => ({}))) as { query?: unknown; size?: unknown };
+    const query = String(body.query ?? "")
+      .trim()
+      .slice(0, 200);
+    if (!query) return c.json({ error: "query is required" }, 400);
+    const size = Math.max(10, Math.min(100, Number(body.size) || 50));
+    try {
+      const r = await fetch(VIBE_URL, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ query, size, user_id: Number(c.var.user.id) }),
+        signal: AbortSignal.timeout(45000),
+      });
+      const data = (await r.json().catch(() => ({}))) as Record<string, unknown>;
+      if (!r.ok) return c.json({ error: "Mix service failed", status: r.status }, 502);
+      return c.json(
+        { query, count: data.count ?? 0, ids: data.ids ?? [], artists: data.artists ?? "" },
+        200,
+      );
+    } catch {
+      return c.json({ error: "Mix service unavailable" }, 503);
+    }
+  })
   .get("/albums", cacheFor(5), validate("query", listQuery), async (c) => {
     const query = c.req.valid("query");
     try {
