@@ -57,8 +57,15 @@ const VIBE_URL = process.env.VIBE_URL || "";
 export default new Hono<AppEnv>()
   .basePath("/library")
   .post("/vibe", requireAuth, requireUserAccount, async (c) => {
-    const body = (await c.req.json().catch(() => ({}))) as { query?: unknown; size?: unknown };
+    const body = (await c.req.json().catch(() => ({}))) as {
+      query?: unknown;
+      size?: unknown;
+      context?: unknown;
+    };
     const query = String(body.query ?? "")
+      .trim()
+      .slice(0, 200);
+    const context = String(body.context ?? "")
       .trim()
       .slice(0, 200);
     if (!query) return c.json({ error: "query is required" }, 400);
@@ -67,7 +74,12 @@ export default new Hono<AppEnv>()
       const r = await fetch(VIBE_URL, {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ query, size, user_id: Number(c.var.user.id) }),
+        body: JSON.stringify({
+          query,
+          size,
+          user_id: Number(c.var.user.id),
+          context: context || undefined,
+        }),
         signal: AbortSignal.timeout(45000),
       });
       const data = (await r.json().catch(() => ({}))) as Record<string, unknown>;
@@ -76,6 +88,36 @@ export default new Hono<AppEnv>()
         { query, count: data.count ?? 0, ids: data.ids ?? [], artists: data.artists ?? "" },
         200,
       );
+    } catch {
+      return c.json({ error: "Mix service unavailable" }, 503);
+    }
+  })
+  // PATCH (Hearth 2026-12-02): POST /api/library/vibe/feedback {song, context, action: "hide"|"unhide"}: a thumbs-down
+  // in a mix hides the song from that mix and similar mixes (stored by the mixer, per signed-in listener).
+  .post("/vibe/feedback", requireAuth, requireUserAccount, async (c) => {
+    const body = (await c.req.json().catch(() => ({}))) as {
+      song?: unknown;
+      context?: unknown;
+      action?: unknown;
+    };
+    const song = String(body.song ?? "")
+      .trim()
+      .slice(0, 200);
+    if (!song.startsWith("song:")) return c.json({ error: "song is required" }, 400);
+    const action = body.action === "unhide" ? "unhide" : "hide";
+    const context = String(body.context ?? "")
+      .trim()
+      .slice(0, 200);
+    try {
+      const r = await fetch(VIBE_URL.replace(/\/vibe$/, "/feedback"), {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ song, context, action, user_id: Number(c.var.user.id) }),
+        signal: AbortSignal.timeout(15000),
+      });
+      const data = (await r.json().catch(() => ({}))) as Record<string, unknown>;
+      if (!r.ok) return c.json({ error: "Mix service failed", status: r.status }, 502);
+      return c.json({ ok: true, families: data.families ?? [] }, 200);
     } catch {
       return c.json({ error: "Mix service unavailable" }, 503);
     }
