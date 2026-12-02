@@ -83,7 +83,8 @@ export default new Hono<AppEnv>()
     try {
       const r = await fetch(VIBE_URL, {
         method: "POST",
-        headers: { "content-type": "application/json" },
+        // the key lets the engine use this listener's own taste (keyless /vibe callers get the house taste)
+        headers: { "content-type": "application/json", "x-engine-key": engineKey() },
         body: JSON.stringify({
           query,
           size,
