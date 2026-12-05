@@ -58,6 +58,7 @@ let root: string;
 
 beforeEach(async () => {
   resetDatabase(db);
+  dbOps.updateSettings({ playlistWorker: { reviewMode: "manual" } });
   syncPathMappings([]);
   root = path.join(state.baseDir, `completed-${++sequence}`);
   await fs.mkdir(path.join(root, "aurral", "release"), { recursive: true });

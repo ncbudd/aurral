@@ -12,6 +12,7 @@ import {
 const [
   state,
   { db },
+  { dbOps },
   { downloadTracker },
   { retryStaleReviews, approveBlockedJob },
   { withDownloadImportLock },
@@ -19,6 +20,7 @@ const [
 ] = await setupIsolatedBackend(
   "review-timeout",
   () => import("../../backend/config/db-sqlite.ts"),
+  () => import("../../backend/db/helpers/index.ts"),
   () => import("../../backend/services/downloadJobs/downloadTracker.ts"),
   () => import("../../backend/services/downloadJobs/blockedJobReview.ts"),
   () => import("../../backend/services/downloadJobs/downloadLocks.ts"),
@@ -30,6 +32,7 @@ let sequence = 0;
 beforeEach(() => {
   downloadTracker.clearAll();
   resetDatabase(db);
+  dbOps.updateSettings({ playlistWorker: { reviewMode: "manual" } });
 });
 afterAll(() => cleanupIsolatedState(state));
 

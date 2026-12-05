@@ -1,16 +1,24 @@
 import { guessArtistMbid } from "../artistMatch.ts";
 import { findTrackReleaseGroup } from "../apiClients/crossProvider.ts";
-import { searchDeezerTracks } from "../apiClients/deezer.ts";
+import { artistNameKey, searchDeezerTracks } from "../apiClients/deezer.ts";
 import { normalizeMatchText, titleSimilarity } from "../trackMatching/nativeMatcher.ts";
-import { withoutFeaturedArtists, withoutRemasterLabel } from "../trackMatching/titleText.ts";
+import {
+  isSameSongTitle,
+  primaryArtistCredit,
+  withoutFeaturedArtists,
+  withoutRemasterLabel,
+} from "../trackMatching/titleText.ts";
 import {
   getArtistByMbid,
   getAlbumByMbid,
+  hasArtistName,
   isCreditedArtist,
   isMetadataNotFoundError,
   listArtistAlbums,
   resolveAlbumByArtistAndTitle,
 } from "../providers/metadataProvider.ts";
+import { db } from "../../config/db-sqlite.ts";
+import { logger } from "../logger.ts";
 import {
   scoreTextMatch as scoreTextMatchBase,
   getYear,
@@ -24,6 +32,111 @@ import { normalizeStringList, type DownloadTrackFields } from "../downloadUtils.
 import { isVariousArtistsCredit } from "../../../lib/artistCredit.ts";
 import { trackSearchArtist } from "./trackSearchQueries.ts";
 import type { NormalizedAlbum, NormalizedRelease } from "../providers/metadataMappers.ts";
+
+// LOCAL PATCH (automatic review) -----------------------------------------
+// A job without an expected length gets every file held as "no comparable
+// length". Before searching, the length comes from the Library's copy of the
+// recording or the same title by the artist, else from Deezer (library jobs
+// only). The lookup is bounded and cached, and a failure leaves the job as it
+// was; the worker saves the length on the job.
+export const DURATION_LOOKUP_TIMEOUT_MS = 2000;
+const DURATION_CACHE_MS = 6 * 60 * 60 * 1000;
+const durationCache = new Map<string, { durationMs: number | null; at: number }>();
+
+const libraryDurationByMbidStmt = db.prepare<[string], { durationMs: number | null }>(
+  `SELECT CAST(json_extract(metadata_json, '$.durationMs') AS INTEGER) AS durationMs
+   FROM library_tracks
+   WHERE mbid = ? AND json_valid(metadata_json)
+     AND json_extract(metadata_json, '$.durationMs') > 0
+   LIMIT 1`,
+);
+const libraryDurationsByTitleStmt = db.prepare<
+  [string],
+  { title: string; artistName: string | null; durationMs: number | null }
+>(
+  `SELECT title, artist_name AS artistName,
+     CAST(json_extract(metadata_json, '$.durationMs') AS INTEGER) AS durationMs
+   FROM library_tracks
+   WHERE lower(title) LIKE ? AND json_valid(metadata_json)
+     AND json_extract(metadata_json, '$.durationMs') > 0
+   LIMIT 50`,
+);
+
+function libraryDurationMs(track: {
+  artistName?: string | null;
+  trackName?: string | null;
+  trackMbid?: string | null;
+}) {
+  const mbid = String(track.trackMbid || "").trim();
+  const byMbid = mbid ? libraryDurationByMbidStmt.get(mbid)?.durationMs : null;
+  if (byMbid && byMbid > 0) return byMbid;
+  const title = String(track.trackName || "").trim();
+  const artist = artistNameKey(track.artistName);
+  if (!title || !artist) return null;
+  const prefix = `${title.toLowerCase().slice(0, 4).replace(/[%_]/g, "")}%`;
+  const row = libraryDurationsByTitleStmt
+    .all(prefix)
+    .find(
+      (entry) => artistNameKey(entry.artistName) === artist && isSameSongTitle(entry.title, title),
+    );
+  return row?.durationMs && row.durationMs > 0 ? row.durationMs : null;
+}
+
+async function deezerDurationMs(
+  track: { artistName?: string | null; trackName?: string | null },
+  signal: AbortSignal,
+) {
+  const artist = String(track.artistName || "").trim();
+  const title = String(track.trackName || "").trim();
+  if (!artist || !title) return null;
+  const results = await searchDeezerTracks(`artist:"${artist}" track:"${title}"`, {
+    limit: 5,
+    signal,
+  });
+  const match = results.find(
+    (entry) =>
+      artistNameKey(entry.artist?.name) === artistNameKey(artist) &&
+      isSameSongTitle(entry.title_short || entry.title, title),
+  );
+  return match?.duration ? match.duration * 1000 : null;
+}
+
+export async function lookupExpectedDurationMs(
+  track: {
+    artistName?: string | null;
+    trackName?: string | null;
+    trackMbid?: string | null;
+    playlistType?: string | null;
+  },
+  { remote = track.playlistType === "library" }: { remote?: boolean } = {},
+) {
+  try {
+    const local = libraryDurationMs(track);
+    if (local) return local;
+  } catch (error) {
+    logger.debug("downloads", "Library length lookup failed", { reason: String(error) });
+  }
+  if (!remote) return null;
+  const key = `${artistNameKey(track.artistName)}\0${String(track.trackName || "").toLowerCase()}`;
+  const cached = durationCache.get(key);
+  if (cached && Date.now() - cached.at < DURATION_CACHE_MS) return cached.durationMs;
+  const controller = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const durationMs = await Promise.race([
+    deezerDurationMs(track, controller.signal).catch(() => null),
+    new Promise<null>((resolve) => {
+      timer = setTimeout(() => {
+        controller.abort();
+        resolve(null);
+      }, DURATION_LOOKUP_TIMEOUT_MS);
+    }),
+  ]);
+  clearTimeout(timer);
+  if (durationCache.size > 2000) durationCache.clear();
+  durationCache.set(key, { durationMs, at: Date.now() });
+  return durationMs;
+}
+// -------------------------------------------------------------------------
 
 type ResolvedTrack = DownloadTrackFields & {
   artistName: string;
@@ -335,6 +448,15 @@ function matchRecording(releaseContext: ReleaseContext | null, track: DownloadTr
   );
 }
 
+function matchesExpectedArtistCredit(
+  expectedArtist: string,
+  candidateArtist: { id?: string | null; name?: string; aliases?: string[] },
+) {
+  if (isCreditedArtist(expectedArtist, candidateArtist)) return true;
+  const primary = primaryArtistCredit(expectedArtist);
+  return Boolean(primary && primary !== expectedArtist && hasArtistName(primary, candidateArtist));
+}
+
 function applyReleaseContext(base: ResolvedTrack, releaseContext: ReleaseContext | null) {
   const existingArtistMbid = String(base.artistMbid || "")
     .trim()
@@ -344,7 +466,7 @@ function applyReleaseContext(base: ResolvedTrack, releaseContext: ReleaseContext
       (artist) => artist?.id && String(artist.id).trim().toLowerCase() === existingArtistMbid,
     ) ||
     releaseContext?.artists?.find(
-      (artist) => artist?.id && isCreditedArtist(base.artistName, artist),
+      (artist) => artist?.id && matchesExpectedArtistCredit(base.artistName, artist),
     );
   if (creditedArtist) {
     base.artistMbid = creditedArtist.id;
@@ -650,6 +772,12 @@ export async function resolveTrackSearchContext(
   let unreachable = false;
 
   let releaseContext: ReleaseContext | UnknownAlbum | null = null;
+  let preservedUnknownRelease: {
+    albumMbid: string;
+    releaseMbid: string | null;
+    trackMbid: string | null;
+    albumTrackTitles: string[];
+  } | null = null;
   if (base.albumMbid) {
     releaseContext = await fetchReleaseContext(base.albumMbid);
     if (!releaseContext) {
@@ -666,16 +794,31 @@ export async function resolveTrackSearchContext(
       (artist) =>
         (base.artistMbid &&
           String(artist?.id || "").toLowerCase() === base.artistMbid.toLowerCase()) ||
-        isCreditedArtist(base.artistName, artist),
+        matchesExpectedArtistCredit(base.artistName, artist),
     );
-    if (
-      releaseContext?.unknown ||
+    if (releaseContext?.unknown) {
+      preservedUnknownRelease = {
+        albumMbid: base.albumMbid,
+        releaseMbid: base.releaseMbid,
+        trackMbid: base.trackMbid,
+        albumTrackTitles: base.albumTrackTitles ?? [],
+      };
+      base.albumMbid = null;
+      base.releaseMbid = null;
+      base.trackMbid = null;
+      releaseContext = null;
+    } else if (
       otherAlbum ||
       (releaseContext && (!credited || !(await holdsTrack(base.albumMbid, base))))
     ) {
       base.albumMbid = null;
       base.releaseMbid = null;
-      base.trackMbid = null;
+      // LOCAL PATCH (redownload loop): the release group does not list the
+      // song by this title, so the search drops the album. A recording the
+      // job was asked for stays the job's, so the imported file is tagged as
+      // that recording and the Library files it under the wanted track rather
+      // than a differently spelled sibling.
+      if (!track?.trackMbid || otherAlbum || !credited) base.trackMbid = null;
       base.albumTrackTitles = [];
       releaseContext = null;
     } else if (album && renamed) {
@@ -700,18 +843,43 @@ export async function resolveTrackSearchContext(
     }
   }
 
+  const primaryArtist = primaryArtistCredit(base.artistName);
   if (!base.artistMbid) {
     base.artistMbid = await guessArtistMbid(base.artistName, { album: base.albumName });
+    if (!base.artistMbid && primaryArtist && primaryArtist !== base.artistName) {
+      base.artistMbid = await guessArtistMbid(primaryArtist, { album: base.albumName });
+    }
   }
 
   if (!base.albumMbid) {
-    const releaseGroup = await resolveReleaseGroup(base);
+    let releaseGroup = await resolveReleaseGroup(base);
     unreachable ||= releaseGroup === UNREACHABLE;
+    if (!releaseGroup && primaryArtist && primaryArtist !== base.artistName) {
+      const primaryReleaseGroup = await resolveReleaseGroup({
+        ...base,
+        artistName: primaryArtist,
+      });
+      unreachable ||= primaryReleaseGroup === UNREACHABLE;
+      if (primaryReleaseGroup && primaryReleaseGroup !== UNREACHABLE) {
+        releaseGroup = primaryReleaseGroup;
+      }
+    }
     if (releaseGroup && releaseGroup !== UNREACHABLE) {
       base.albumMbid = releaseGroup.id;
       base.albumName ||= releaseGroup.title || null;
       base.releaseYear ||= releaseGroup.releaseYear;
     }
+  }
+
+  if (!base.albumMbid && preservedUnknownRelease) {
+    base.albumMbid = preservedUnknownRelease.albumMbid;
+    base.releaseMbid = preservedUnknownRelease.releaseMbid;
+    base.trackMbid = preservedUnknownRelease.trackMbid;
+    base.albumTrackTitles = preservedUnknownRelease.albumTrackTitles;
+    if (base.artistAliases.length === 0 && base.artistMbid) {
+      base.artistAliases = await fetchArtistAliases(base.artistMbid);
+    }
+    return base;
   }
 
   let matchedTrackDurationMs = null;
@@ -751,7 +919,12 @@ export async function resolveTrackSearchContext(
     base.artistAliases = await fetchArtistAliases(base.artistMbid);
   }
 
-  if (!base.durationMs) base.durationMs = await deezerTrackLength(base);
+  if (!base.durationMs) {
+    const playlistType = (track as { playlistType?: string | null }).playlistType ?? null;
+    base.durationMs =
+      (await lookupExpectedDurationMs({ ...base, playlistType })) ??
+      (playlistType === "library" ? null : await deezerTrackLength(base));
+  }
 
   return namesAlbum && unreachable ? { ...base, metadataUnreachable: true } : base;
 }

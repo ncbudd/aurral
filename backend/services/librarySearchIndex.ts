@@ -192,3 +192,182 @@ export function rebuildLibrarySearchIndex() {
   })();
   return true;
 }
+
+// LOCAL PATCH (library scan stall) ---------------------------------------
+// rebuildLibrarySearchIndex rewrites every document and the whole FTS index
+// in one write transaction, 11 to 16 seconds on a 100k-track Library, and
+// every other process's write (the app's own requests included) waits that
+// long or fails with "database is locked". A scan instead brings the
+// documents up to date a page of entities at a time: each page is compared
+// outside any transaction and only a page that differs is rewritten, in a
+// short transaction of its own, with the event loop free between pages. The
+// documents' triggers keep the FTS index in step row by row, so the end state
+// matches a rebuild's (document row IDs aside).
+const SEARCH_KINDS = ["artist", "album", "track"] as const;
+type SearchKind = (typeof SEARCH_KINDS)[number];
+const SEARCH_KIND_LIST = SEARCH_KINDS.map((kind) => `'${kind}'`).join(", ");
+type SearchDocument = {
+  entity_id: number;
+  title: string;
+  artist_name: string;
+  album_name: string;
+  title_key: string;
+  search_text: string;
+};
+
+// The same documents populateLibrarySearchDocuments writes, for the
+// entities with IDs above the first parameter, up to the second.
+const DESIRED_DOCUMENTS_SQL: Record<SearchKind, string> = {
+  artist: `SELECT artist.id AS entity_id, artist.name AS title, '' AS artist_name,
+      '' AS album_name, aurral_search_key(artist.name) AS title_key,
+      aurral_search_document(artist.name) AS search_text
+    FROM library_artists AS artist
+    WHERE artist.id > @after AND artist.id <= @upTo
+    ORDER BY artist.id LIMIT @limit`,
+  album: `SELECT album.id AS entity_id, album.title AS title,
+      trim(coalesce(artist.name, '') || ' ' || coalesce(album.album_artist, '')) AS artist_name,
+      '' AS album_name, aurral_search_key(album.title) AS title_key,
+      aurral_search_document(album.title, artist.name, album.album_artist) AS search_text
+    FROM library_albums AS album
+    JOIN library_artists AS artist ON artist.id = album.artist_id
+    WHERE album.id > @after AND album.id <= @upTo
+    ORDER BY album.id LIMIT @limit`,
+  track: `SELECT track.id AS entity_id, track.title AS title,
+      trim(coalesce(track.artist_name, '') || ' ' || coalesce(group_concat(DISTINCT artist.name), '')) AS artist_name,
+      trim(coalesce(group_concat(DISTINCT album.title), '') || ' ' || coalesce(group_concat(DISTINCT album.album_artist), '')) AS album_name,
+      aurral_search_key(track.title) AS title_key,
+      aurral_search_document(
+        track.title,
+        track.artist_name,
+        group_concat(DISTINCT artist.name || char(31)),
+        group_concat(DISTINCT album.title || char(31)),
+        group_concat(DISTINCT album.album_artist || char(31))
+      ) AS search_text
+    FROM library_tracks AS track
+    LEFT JOIN library_album_tracks AS album_track ON album_track.track_id = track.id
+    LEFT JOIN library_albums AS album ON album.id = album_track.album_id
+    LEFT JOIN library_artists AS artist ON artist.id = album.artist_id
+    WHERE track.id > @after AND track.id <= @upTo
+    GROUP BY track.id
+    ORDER BY track.id LIMIT @limit`,
+};
+type PageQuery = { after: number; upTo: number; limit: number };
+type RangeQuery = { kind: SearchKind; after: number; upTo: number };
+let refreshStatements:
+  | {
+      desired: Record<SearchKind, Statement<[PageQuery], SearchDocument>>;
+      stored: Statement<[RangeQuery], SearchDocument>;
+      upsert: Statement<[SearchDocument & { kind: SearchKind }]>;
+      remove: Statement<[{ kind: SearchKind; id: number }]>;
+      anyAbove: Statement<[{ kind: SearchKind; after: number }], { 1: number }>;
+      removeAbove: Statement<[{ kind: SearchKind; after: number }]>;
+      anyOtherKind: Statement<[], { 1: number }>;
+      removeOtherKinds: Statement<[]>;
+    }
+  | undefined;
+
+function prepareRefresh() {
+  if (refreshStatements) return refreshStatements;
+  db.function("aurral_search_key", { deterministic: true }, searchKey);
+  db.function("aurral_search_document", { deterministic: true, varargs: true }, searchDocument);
+  refreshStatements = {
+    desired: {
+      artist: db.prepare<[PageQuery], SearchDocument>(DESIRED_DOCUMENTS_SQL.artist),
+      album: db.prepare<[PageQuery], SearchDocument>(DESIRED_DOCUMENTS_SQL.album),
+      track: db.prepare<[PageQuery], SearchDocument>(DESIRED_DOCUMENTS_SQL.track),
+    },
+    stored: db.prepare<[RangeQuery], SearchDocument>(
+      `SELECT entity_id, title, artist_name, album_name, title_key, search_text
+       FROM library_search_documents
+       WHERE entity_kind = @kind AND entity_id > @after AND entity_id <= @upTo`,
+    ),
+    upsert: db.prepare<[SearchDocument & { kind: SearchKind }]>(
+      `INSERT INTO library_search_documents
+         (entity_kind, entity_id, title, artist_name, album_name, title_key, search_text)
+       VALUES (@kind, @entity_id, @title, @artist_name, @album_name, @title_key, @search_text)
+       ON CONFLICT(entity_kind, entity_id) DO UPDATE SET
+         title = excluded.title,
+         artist_name = excluded.artist_name,
+         album_name = excluded.album_name,
+         title_key = excluded.title_key,
+         search_text = excluded.search_text`,
+    ),
+    remove: db.prepare<[{ kind: SearchKind; id: number }]>(
+      "DELETE FROM library_search_documents WHERE entity_kind = @kind AND entity_id = @id",
+    ),
+    anyAbove: db.prepare<[{ kind: SearchKind; after: number }], { 1: number }>(
+      "SELECT 1 FROM library_search_documents WHERE entity_kind = @kind AND entity_id > @after LIMIT 1",
+    ),
+    removeAbove: db.prepare<[{ kind: SearchKind; after: number }]>(
+      "DELETE FROM library_search_documents WHERE entity_kind = @kind AND entity_id > @after",
+    ),
+    anyOtherKind: db.prepare<[], { 1: number }>(
+      `SELECT 1 FROM library_search_documents WHERE entity_kind NOT IN (${SEARCH_KIND_LIST}) LIMIT 1`,
+    ),
+    removeOtherKinds: db.prepare<[]>(
+      `DELETE FROM library_search_documents WHERE entity_kind NOT IN (${SEARCH_KIND_LIST})`,
+    ),
+  };
+  return refreshStatements;
+}
+
+const sameDocument = (left: SearchDocument, right: SearchDocument) =>
+  left.title === right.title &&
+  left.artist_name === right.artist_name &&
+  left.album_name === right.album_name &&
+  left.title_key === right.title_key &&
+  left.search_text === right.search_text;
+
+// The writes that bring the stored documents of a range to the wanted ones.
+function documentChanges(desired: SearchDocument[], stored: SearchDocument[]) {
+  const storedById = new Map(stored.map((document) => [document.entity_id, document]));
+  const wantedIds = new Set(desired.map((document) => document.entity_id));
+  return {
+    upserts: desired.filter((document) => {
+      const current = storedById.get(document.entity_id);
+      return !current || !sameDocument(current, document);
+    }),
+    removals: stored.filter((document) => !wantedIds.has(document.entity_id)),
+  };
+}
+
+const nextTurn = () => new Promise<void>((resolve) => setImmediate(resolve));
+
+export async function refreshLibrarySearchIndex({ pageSize = 500 } = {}) {
+  if (!indexAvailable) return false;
+  const statements = prepareRefresh();
+  // Only a write that has something to do takes the database.
+  if (statements.anyOtherKind.get()) statements.removeOtherKinds.run();
+  for (const kind of SEARCH_KINDS) {
+    let after = 0;
+    for (;;) {
+      const page = statements.desired[kind].all({
+        after,
+        upTo: Number.MAX_SAFE_INTEGER,
+        limit: pageSize,
+      });
+      if (page.length === 0) break;
+      const upTo = page.at(-1)!.entity_id;
+      const range = { kind, after, upTo };
+      const { upserts, removals } = documentChanges(page, statements.stored.all(range));
+      if (upserts.length > 0 || removals.length > 0) {
+        // Read again inside the transaction, so a change another process
+        // made since the comparison is not overwritten with older text.
+        db.transaction(() => {
+          const changes = documentChanges(
+            statements.desired[kind].all({ after, upTo, limit: -1 }),
+            statements.stored.all(range),
+          );
+          for (const document of changes.upserts) statements.upsert.run({ ...document, kind });
+          for (const document of changes.removals) {
+            statements.remove.run({ kind, id: document.entity_id });
+          }
+        })();
+      }
+      after = upTo;
+      await nextTurn();
+    }
+    if (statements.anyAbove.get({ kind, after })) statements.removeAbove.run({ kind, after });
+  }
+  return true;
+}

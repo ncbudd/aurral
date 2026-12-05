@@ -1,6 +1,7 @@
 import { isRecord } from "../../lib/isRecord.ts";
 import type { PipelinePayload } from "./downloadPipeline.ts";
 import path from "node:path";
+import fs from "node:fs/promises";
 import {
   recordAlbumGrabQueued,
   recordAlbumGrabPhase,
@@ -28,6 +29,7 @@ import {
   finalizePipelineJobSuccess,
   getPayloadCandidate,
   hasNextCandidate,
+  refreshCompletedPipelinePlaylist,
 } from "./pipelineHelpers.ts";
 import {
   getActiveDownloadAttemptId,
@@ -37,6 +39,7 @@ import {
 } from "./downloadJobs/downloadCancellation.ts";
 import { downloadDestinationForJob } from "./downloadJobs/downloadOwnership.ts";
 import { attemptRelease } from "./releaseResolver.ts";
+import { getIndexedLibraryFile } from "./libraryMediaStore.ts";
 
 type AlbumGrabCandidate = { raw?: unknown; releaseVerified?: unknown };
 
@@ -49,6 +52,25 @@ type AlbumGrabPayload = Parameters<typeof recordAlbumGrabPhase>[0] & {
 };
 
 const NOT_IN_ALBUM_REASON = "Track was not in the album download";
+
+// LOCAL PATCH (album import duplicates, 2026-11-26): two jobs for the same
+// recording can be open at once (an album requested twice), and a song can
+// already be in the Library from an import no job owns. An album download
+// then wrote "01 - Dead Company (2).flac" beside the Library file. A
+// non-upgrade album import whose file name is taken by the same recording
+// (by the Library index, or a finished job) keeps that file and drops the copy.
+async function sameRecordingAlreadyAt(finalPath: string, job: DownloadJob) {
+  if (!job.trackMbid) return false;
+  const exists = await fs.stat(finalPath).then(
+    (stat) => stat.isFile(),
+    () => false,
+  );
+  if (!exists) return false;
+  if (getIndexedLibraryFile(finalPath)?.trackMbid === job.trackMbid) return true;
+  return downloadTracker
+    .getDoneByFinalPath(finalPath)
+    .some((other) => other.id !== job.id && other.trackMbid === job.trackMbid);
+}
 const NO_RELEASE_FILLED_REASON = "No release from this source filled the missing tracks";
 
 const albumGroupJobIds = (payload: AlbumGrabPayload) =>
@@ -324,6 +346,25 @@ export async function finishAlbumGrab<Payload extends PipelinePayload>(
         : job;
       const finalPath = path.join(destination, buildTrackFileName(placed, ext));
       const committed = await withPipelineCommitLock(peerPayload, async () => {
+        if (
+          !inPlace &&
+          !job.upgradeForJobId &&
+          payload.upgrade !== true &&
+          (await sameRecordingAlreadyAt(finalPath, job))
+        ) {
+          if (!preserveSource) await fs.rm(match.filePath, { force: true });
+          logger.info(source, "Album track is already in the Library; kept the existing file", {
+            jobId: job.id,
+            finalPath,
+          });
+          if (
+            downloadTracker.setDone(job.id, finalPath, job.albumName || album, null, {
+              reusedLibraryFile: true,
+            }) !== false
+          )
+            await refreshCompletedPipelinePlaylist(job);
+          return null;
+        }
         const committedFinalPath = inPlace
           ? match.filePath
           : await commitDownloadedFile(match.filePath, finalPath, { preserveSource });
