@@ -12,7 +12,7 @@ import {
   useSearchAlbumState,
   type SearchAlbum,
 } from "./SearchAlbumResults";
-import { SongDownload, useSongPlayback } from "./SearchSongList";
+import { SongDownload, useDownloadAndPlay, useSongPlayback } from "./SearchSongList";
 import { useToast } from "../contexts/ToastContext";
 import { isAlbumCompleteInLibrary } from "../utils/albumAddAction";
 import { useArtistPreviewPlayback } from "../hooks/useArtistPreviewPlayback";
@@ -112,9 +112,9 @@ function AlbumAction({
 function SongAction({ song, canDownload }: { song: SearchItem; canDownload: boolean }) {
   const playback = useSongPlayback(song);
   const title = song.title || "";
-  return (
-    <>
-      {playback ? (
+  if (playback) {
+    return (
+      <>
         <PlayButton
           label={`${playback.verb} ${title}`}
           playing={playback.playing}
@@ -122,8 +122,24 @@ function SongAction({ song, canDownload }: { song: SearchItem; canDownload: bool
           text={playback.verb}
           onPlay={playback.toggle}
         />
-      ) : null}
-      {canDownload && !song.inLibrary ? <SongDownload song={song} showLabel /> : null}
+        {canDownload && !song.inLibrary ? <SongDownload song={song} showLabel /> : null}
+      </>
+    );
+  }
+  return canDownload && !song.inLibrary ? <DownloadPlayAction song={song} /> : null;
+}
+
+// LOCAL PATCH (2026-11-21): play downloads the song, then plays it.
+function DownloadPlayAction({ song }: { song: SearchItem }) {
+  const { waiting, start } = useDownloadAndPlay(song);
+  return (
+    <>
+      <PlayButton
+        label={waiting ? `Downloading ${song.title || ""}` : `Play ${song.title || ""}`}
+        playing={false}
+        onPlay={() => void start()}
+      />
+      <SongDownload song={song} showLabel />
     </>
   );
 }

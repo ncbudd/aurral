@@ -63,13 +63,19 @@ interface UsenetRankOptions {
 
 type PhraseSpan = [start: number, end: number];
 
+// LOCAL PATCH (2026-11-21): never grab music-video releases (Audio/Video 3020,
+// or video markers in the title) when looking for audio.
+const VIDEO_RELEASE =
+  /(?:^|[^a-z0-9])(?:480p|576p|720p|1080[pi]|2160p|4k|uhd|[xh]\.?26[45]|hevc|avc|xvid|divx|mkv|mp4|m2ts|web-?dl|webrip|hdtv|bdrip|brrip|bluray|blu-ray|dvd(?:rip|r|5|9)?|mvid|musicvideo)(?:[^a-z0-9]|$)/i;
 function hasAudioCategory(release: UsenetRelease) {
+  if (VIDEO_RELEASE.test(String(release?.title || ""))) return false;
+  // LOCAL PATCH: never grab releases over 4 GB (disc images, video, box sets).
+  if (Number(release?.size || 0) > 4096 * 1024 * 1024) return false;
   const categories = Array.isArray(release?.categories) ? release.categories : [];
   if (categories.length === 0) return true;
-  return categories.some((category) => {
-    const id = Number(category);
-    return Number.isFinite(id) && id >= AUDIO_CATEGORY_MIN && id <= AUDIO_CATEGORY_MAX;
-  });
+  const ids = categories.map(Number).filter((id) => Number.isFinite(id));
+  if (ids.length > 0 && ids.every((id) => id === 3020)) return false;
+  return ids.some((id) => id >= AUDIO_CATEGORY_MIN && id <= AUDIO_CATEGORY_MAX && id !== 3020);
 }
 
 function hasConflictingYear(title: string, expectedYear: string | null) {

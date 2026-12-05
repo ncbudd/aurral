@@ -14,6 +14,7 @@ import type {
   LibraryAlbumsRow,
   LibraryArtistsRow,
   LibraryMediaFilesRow,
+  LibraryTracksRow,
   SettingsRow,
 } from "../db/rows.ts";
 import {
@@ -116,6 +117,14 @@ const albumStmt = db.prepare<
 const albumFilesStmt = db.prepare<[number], Pick<LibraryMediaFilesRow, "path">>(
   `SELECT path FROM library_media_files
   WHERE album_id = ? AND available = 1 ORDER BY path COLLATE NOCASE LIMIT 100`,
+);
+const albumTrackStmt = db.prepare<[number], Pick<LibraryTracksRow, "title">>(
+  `SELECT track.title
+  FROM library_album_tracks AS link
+  JOIN library_tracks AS track ON track.id = link.track_id
+  WHERE link.album_id = ?
+  ORDER BY link.disc_number, link.track_number, track.id
+  LIMIT 1`,
 );
 const aurralFilesStmt = db.prepare<[number], Pick<LibraryMediaFilesRow, "path">>(
   "SELECT path FROM library_media_files WHERE album_id = ? AND available = 1 AND source = 'aurral'",
@@ -363,9 +372,13 @@ async function findArtistPhoto(mbid: string): Promise<ArtworkLookup> {
   return { artwork: null, transient: Boolean(photo?.transient || image.transientError) };
 }
 
-async function findDeezerCover(artistName: string, albumTitle: string): Promise<ArtworkLookup> {
+async function findDeezerCover(
+  artistName: string,
+  albumTitle: string,
+  trackTitle: string,
+): Promise<ArtworkLookup> {
   try {
-    const cover = await findDeezerAlbumCover(artistName, albumTitle);
+    const cover = await findDeezerAlbumCover(artistName, albumTitle, { trackTitle });
     return cover ? await downloadArtwork(cover) : { artwork: null };
   } catch {
     return { artwork: null, transient: true };
@@ -391,7 +404,8 @@ async function findAlbumCover(albumId: number): Promise<ArtworkLookup> {
     ? await downloadArtwork(releaseGroup.imageUrl)
     : null;
   if (fromReleaseGroup?.artwork) return fromReleaseGroup;
-  const fromDeezer = await findDeezerCover(album.artist_name, album.title);
+  const trackTitle = albumTrackStmt.get(albumId)?.title || "";
+  const fromDeezer = await findDeezerCover(album.artist_name, album.title, trackTitle);
   if (fromDeezer?.artwork) return fromDeezer;
   return {
     artwork: null,

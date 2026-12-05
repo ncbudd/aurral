@@ -44,7 +44,14 @@ export interface StoredPlaylistWorker {
   concurrency?: unknown;
   retryPausedPlaylistIds?: unknown;
   paused?: unknown;
+  reviewMode?: unknown;
 }
+
+// LOCAL PATCH (automatic review): the worker's ceiling, and how a download
+// that needs review is decided ("auto" by rules, "manual" waits for a person).
+export const MAX_WORKER_CONCURRENCY = 32;
+export const normalizeReviewMode = (value: unknown) =>
+  value === "manual" ? ("manual" as const) : ("auto" as const);
 
 const inboxSchema = v.looseObject({
   releases: flag,
@@ -140,7 +147,7 @@ function normalizePlaylistWorkerSettings(raw: StoredPlaylistWorker | null | unde
   const parsedConcurrency = Number(worker.concurrency);
   const concurrency =
     Number.isFinite(parsedConcurrency) && parsedConcurrency >= 1
-      ? Math.min(3, Math.floor(parsedConcurrency))
+      ? Math.min(MAX_WORKER_CONCURRENCY, Math.floor(parsedConcurrency))
       : 2;
   const retryPausedPlaylistIds = Array.isArray(worker.retryPausedPlaylistIds)
     ? [
@@ -153,6 +160,7 @@ function normalizePlaylistWorkerSettings(raw: StoredPlaylistWorker | null | unde
     concurrency,
     retryPausedPlaylistIds,
     paused: worker.paused === true,
+    reviewMode: normalizeReviewMode(worker.reviewMode),
   };
 }
 

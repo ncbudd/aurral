@@ -49,12 +49,17 @@ import { recordTrackJobFailed, recordTrackJobRequeued } from "../aurralHistorySe
 import { recordRequestGroupDownloaded } from "../aurralHistoryRequests.ts";
 import { finalizeQualityUpgradeFailure } from "../qualityUpgradeOutcome.ts";
 import { isUnknownTitle } from "../trackMatching/titleText.ts";
+import { MAX_WORKER_CONCURRENCY, normalizeReviewMode } from "../../db/helpers/settings.ts";
 
 const DEFAULT_CONCURRENCY = 3;
 const SEARCH_SLOT_RECHECK_MS = 2000;
 const RESEARCH_BATCH_SIZE = 500;
 const MIN_CONCURRENCY = 1;
-const MAX_CONCURRENCY = 3;
+// LOCAL PATCH (automatic review): up to 32 tracks at once. The Soulseek
+// search limit is applied when a pipeline step picks its source
+// (slskdSearchLimit in downloadPipeline.ts), so a busy Soulseek does not stop
+// jobs from starting on other sources.
+const MAX_CONCURRENCY = MAX_WORKER_CONCURRENCY;
 // Bulk album requests can keep every slot busy for days, so flow mixes (Discover Weekly, mood
 // mixes) never started. When the normal slots are full, up to this many more open for flow-mix
 // songs only. Static playlists and library requests never use them.
@@ -67,8 +72,21 @@ const RELEASE_WAIT_REASON = "Waiting for metadata to read the album release";
 // The worker hands a job to the pipeline only while fewer jobs than its
 // concurrency are searching, so a large playlist does not start every
 // provider search at once.
-function countSearchingPipelineJobs() {
-  return downloadPipelineQueue.list().filter((entry) => entry.payload?.phase === "search").length;
+// LOCAL PATCH (source spread): a step waiting because every source is at its
+// job limit holds no source and searches nothing, so it does not take a
+// search slot. Counting it did: once more steps waited than the worker has
+// slots, no job started at all, not even a song already in the Library.
+// Waiting steps have their own ceiling (four times the concurrency) so the
+// queue cannot grow without end while every source is busy.
+export function countPipelineSearches() {
+  let searching = 0;
+  let waiting = 0;
+  for (const entry of downloadPipelineQueue.list()) {
+    if (entry.payload?.phase !== "search") continue;
+    if (entry.payload?.waitingForSourceRoom === true) waiting += 1;
+    else searching += 1;
+  }
+  return { searching, waiting };
 }
 
 const currentFlowIds = () => new Set(flowPlaylistConfig.getFlows().map((flow) => String(flow.id)));
@@ -384,6 +402,7 @@ export class DownloadWorker {
       concurrency: this._normalizeConcurrency(raw.concurrency),
       retryPausedPlaylistIds: this._normalizeRetryPausedPlaylistIds(raw.retryPausedPlaylistIds),
       paused: raw.paused === true,
+      reviewMode: normalizeReviewMode(raw.reviewMode),
     };
   }
 
@@ -396,6 +415,10 @@ export class DownloadWorker {
           : this._normalizeConcurrency(nextSettings.concurrency),
       retryPausedPlaylistIds: this._normalizeRetryPausedPlaylistIds(base.retryPausedPlaylistIds),
       paused: nextSettings.paused ?? base.paused,
+      reviewMode:
+        nextSettings.reviewMode === undefined
+          ? base.reviewMode
+          : normalizeReviewMode(nextSettings.reviewMode),
     };
     dbOps.updateSettings({ playlistWorker: normalized });
     if (base.paused && !normalized.paused) await startWorkerIfPending();
@@ -563,9 +586,11 @@ export class DownloadWorker {
       }
       while (this.activeCount < concurrency + MIX_RESERVED_SLOTS) {
         let job: DownloadJob | null | undefined;
+        const pipeline = countPipelineSearches();
         if (
           this.activeCount >= concurrency ||
-          this.activeCount + countSearchingPipelineJobs() >= concurrency
+          this.activeCount + pipeline.searching >= concurrency ||
+          pipeline.waiting >= concurrency * 4
         ) {
           job = this._getReservedMixJob();
           if (!job) {

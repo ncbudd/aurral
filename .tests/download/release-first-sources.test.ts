@@ -115,6 +115,7 @@ beforeEach(() => {
   vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"], now });
   vi.setTimerTickMode("nextTimerAsync");
   resetDatabase(db);
+  dbOps.updateSettings({ playlistWorker: { reviewMode: "manual" } });
   // A released track wakes the worker, and a queued step would start the
   // pipeline worker; these tests drive both themselves.
   vi.spyOn(downloadWorker, "start").mockImplementation(async () => {});

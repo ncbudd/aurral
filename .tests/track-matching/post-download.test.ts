@@ -4,7 +4,7 @@
 
 import type { IAudioMetadata, ICommonTagsResult } from "music-metadata";
 import { audioMetadata } from "../download/fixtures.ts";
-import { test, afterAll, vi } from "vite-plus/test";
+import { test, beforeEach, afterEach, afterAll, vi } from "vite-plus/test";
 import assert from "node:assert/strict";
 import { execFileSync } from "child_process";
 import { mkdtempSync, rmSync } from "node:fs";
@@ -15,7 +15,27 @@ import {
   selectVerifiedDownloadedFile,
   POST_DOWNLOAD_DECISIONS,
 } from "../../backend/services/trackMatching/index.ts";
+import { dbOps } from "../../backend/db/helpers/index.ts";
 import { lookupIds } from "../../backend/services/providers/metadataProvider.ts";
+
+const baseGetSettings = dbOps.getSettings.bind(dbOps);
+let restoreReviewMode: (() => void) | null = null;
+
+beforeEach(() => {
+  const spy = vi.spyOn(dbOps, "getSettings").mockImplementation(() => {
+    const settings = baseGetSettings();
+    return {
+      ...settings,
+      playlistWorker: { ...settings.playlistWorker, reviewMode: "manual" },
+    };
+  });
+  restoreReviewMode = () => spy.mockRestore();
+});
+
+afterEach(() => {
+  restoreReviewMode?.();
+  restoreReviewMode = null;
+});
 
 vi.mock("../../backend/services/providers/metadataProvider.ts", async (importOriginal) => ({
   ...(await importOriginal<

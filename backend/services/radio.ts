@@ -52,6 +52,10 @@ const MAIN_GENRE_SHARE = 0.2;
 const RECENT_PLAY_MS = 24 * 60 * 60 * 1000;
 const RECENT_PENALTY = 0.15;
 const FALLBACK_SCORE = 0.05;
+// Second-degree similar artists (see bridgedArtistScores).
+const MIN_CLOSE_ARTISTS = 6;
+const MAX_BRIDGES = 5;
+const BRIDGE_WHOLE_CATALOG = 0.4;
 
 const radioSize = (limit: number) =>
   Math.max(1, Math.min(MAX_LIMIT, Math.floor(limit) || DEFAULT_LIMIT));
@@ -195,14 +199,9 @@ function resolveSeed(seed: RadioSeed, fill: boolean) {
   return { artists, external, genres, trackIds };
 }
 
-async function similarArtistScores(
-  seeds: RadioArtistRef[],
-  similarArtists: NonNullable<RadioOptions["similarArtists"]>,
-) {
-  const lists = await Promise.all(
-    seeds.map((seed) => withinBudget(similarArtists(seed), [] as SimilarArtist[])),
-  );
-  const similar = lists.flat();
+const clampMatch = (value: number) => Math.max(0, Math.min(1, Number(value) || 0));
+
+function libraryScores(similar: SimilarArtist[], scoreOf: (match: number) => number) {
   const mbids = uniqueText(similar.map((artist) => artist.mbid));
   const names = uniqueText(similar.map((artist) => artist.name));
   const scores = new Map<number, number>();
@@ -223,12 +222,67 @@ async function similarArtistScores(
   }
   const libraryArtists = db.prepare<string[], ArtistRow>(branches.join(" UNION ")).all(...params);
   for (const entry of similar) {
-    const match = Math.max(0, Math.min(1, entry.match));
+    const score = scoreOf(clampMatch(entry.match));
     for (const artist of libraryArtists) {
       if (isSameArtist(entry, { mbid: artist.mbid, name: artist.name })) {
-        scores.set(artist.id, Math.max(scores.get(artist.id) ?? 0, 0.35 + 0.6 * match));
+        scores.set(artist.id, Math.max(scores.get(artist.id) ?? 0, score));
       }
     }
+  }
+  return scores;
+}
+
+async function similarArtistScores(
+  seeds: RadioArtistRef[],
+  similarArtists: NonNullable<RadioOptions["similarArtists"]>,
+) {
+  const lists = await Promise.all(
+    seeds.map((seed) => withinBudget(similarArtists(seed), [] as SimilarArtist[])),
+  );
+  const similar = lists.flat();
+  return { similar, scores: libraryScores(similar, (match) => 0.35 + 0.6 * match) };
+}
+
+// When the library has only a few of the seed's similar artists, look one step
+// further: artists similar to the seed's closest similar artists, whether or not
+// those bridge artists are in the library. A second-degree artist scores by both
+// links (below a direct match), and only a strong one plays beyond the seed's genres.
+async function bridgedArtistScores(
+  first: SimilarArtist[],
+  close: Map<number, number>,
+  seeds: RadioArtistRef[],
+  similarArtists: NonNullable<RadioOptions["similarArtists"]>,
+) {
+  const scores = new Map<number, number>();
+  if (close.size >= MIN_CLOSE_ARTISTS || !first.length) return scores;
+  const seedNames = new Set(
+    uniqueText(seeds.map((seed) => seed.name)).map((name) => name.toLowerCase()),
+  );
+  const seen = new Set<string>();
+  const bridges = [...first]
+    .sort((left, right) => clampMatch(right.match) - clampMatch(left.match))
+    .filter((artist) => {
+      const mbid = artist.mbid?.trim();
+      if (!mbid || seedNames.has(artist.name.toLowerCase()) || seen.has(mbid)) return false;
+      seen.add(mbid);
+      return true;
+    })
+    .slice(0, MAX_BRIDGES);
+  const lists = await Promise.all(
+    bridges.map((bridge) =>
+      withinBudget(
+        similarArtists({ mbid: bridge.mbid, name: bridge.name }),
+        [] as SimilarArtist[],
+      ).then((list) =>
+        list.map((entry) => ({
+          ...entry,
+          match: clampMatch(bridge.match) * clampMatch(entry.match),
+        })),
+      ),
+    ),
+  );
+  for (const [artistId, score] of libraryScores(lists.flat(), (match) => 0.2 + 0.6 * match)) {
+    if (!close.has(artistId)) scores.set(artistId, score);
   }
   return scores;
 }
@@ -614,18 +668,25 @@ export async function radioPicks({
   ];
 
   const scores = fill ? genreArtistScores(resolved.genres) : new Map<number, number>();
-  const similar = await similarArtistScores(
+  const direct = await similarArtistScores(
     fill ? similarSeeds.slice(0, MAX_SIMILAR_SEEDS) : similarSeeds,
     similarArtists,
   );
-  for (const [artistId, score] of similar) {
+  const similar = direct.scores;
+  for (const artistId of seedArtistIds) similar.delete(artistId);
+  const bridged = await bridgedArtistScores(direct.similar, similar, similarSeeds, similarArtists);
+  for (const artistId of seedArtistIds) bridged.delete(artistId);
+  for (const [artistId, score] of [...similar, ...bridged]) {
     scores.set(artistId, Math.max(scores.get(artistId) ?? 0, score));
   }
   for (const artistId of seedArtistIds) scores.set(artistId, 1);
   const blocked = withoutBlockedArtists(scores, seedArtistIds, userId);
 
   const excluded = new Set([...positiveIds(exclude), ...resolved.trackIds]);
-  const wholeCatalog = (artistId: number) => seedArtistIds.has(artistId) || similar.has(artistId);
+  const wholeCatalog = (artistId: number) =>
+    seedArtistIds.has(artistId) ||
+    similar.has(artistId) ||
+    (bridged.get(artistId) ?? 0) >= BRIDGE_WHOLE_CATALOG;
   const genreOnly = [...scores.keys()].filter((artistId) => !wholeCatalog(artistId));
   let pool = candidateTracks(
     [...scores.keys()],

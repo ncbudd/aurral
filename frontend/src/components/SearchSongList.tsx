@@ -1,4 +1,4 @@
-import type { ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { Download, Music, Pause, Play } from "./icons";
 import AddActionButton from "./AddActionButton";
 import { DotLoader } from "./DotLoader";
@@ -23,6 +23,9 @@ import {
 import { trackDownloadActionLabel } from "../utils/trackDownloadLabel.ts";
 import { formatDuration } from "../pages/library/libraryShared.tsx";
 import { searchTrackPayload } from "../pages/searchPageUtils.ts";
+import { librarySearchQuery } from "../utils/api/endpoints/search.ts";
+import { queryClient } from "../queryClient.ts";
+import { useToast } from "../contexts/ToastContext";
 
 type SearchSongListProps = {
   songs: SearchItem[];
@@ -89,6 +92,101 @@ export function useSongPlayback(song: SearchItem) {
 }
 
 type SongPlayback = ReturnType<typeof useSongPlayback>;
+
+// LOCAL PATCH (2026-11-21): pressing play on a song that is not in the
+// library downloads it, waits for the file, then starts playing it.
+const DOWNLOAD_PLAY_POLL_MS = 5_000;
+const DOWNLOAD_PLAY_TIMEOUT_MS = 5 * 60_000;
+const normalizeName = (value: unknown) =>
+  String(value ?? "")
+    .toLowerCase()
+    .normalize("NFKD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .replace(/\(.*?\)|\[.*?\]/g, " ")
+    .replace(/[^a-z0-9]+/g, " ")
+    .trim();
+
+async function findPlayableLibraryTrack(song: SearchItem) {
+  const title = normalizeName(song.title);
+  const artist = normalizeName(song.artistName);
+  if (!title) return null;
+  const result = await queryClient.fetchQuery({
+    ...librarySearchQuery(`${song.artistName || ""} ${song.title || ""}`.trim(), 20),
+    staleTime: 0,
+  });
+  return (
+    result.tracks.find((track) => {
+      if (!track.streamPath) return false;
+      const t = normalizeName(track.title);
+      const a = normalizeName(track.artistName);
+      const titleOk = t === title || t.startsWith(title) || title.startsWith(t);
+      const artistOk = !artist || !a || a.includes(artist) || artist.includes(a);
+      return titleOk && artistOk;
+    }) || null
+  );
+}
+
+export function useDownloadAndPlay(song: SearchItem) {
+  const { playTrack } = useAudioQueue();
+  const { addTrackToLibrary } = useAddTrackToLibrary();
+  const { showInfo, showError } = useToast();
+  const [waiting, setWaiting] = useState(false);
+  const cancelled = useRef(false);
+  useEffect(() => {
+    cancelled.current = false;
+    return () => {
+      cancelled.current = true;
+    };
+  }, []);
+  const start = async () => {
+    if (waiting) return;
+    setWaiting(true);
+    try {
+      const ready = await findPlayableLibraryTrack(song).catch(() => null);
+      if (!ready) {
+        await addTrackToLibrary(searchTrackPayload(song), String(song.key ?? song.id));
+        showInfo(`Downloading ${song.title}. It will start playing when it's ready.`);
+      }
+      const deadline = Date.now() + DOWNLOAD_PLAY_TIMEOUT_MS;
+      let found = ready;
+      while (!found && !cancelled.current && Date.now() < deadline) {
+        await new Promise((resolve) => setTimeout(resolve, DOWNLOAD_PLAY_POLL_MS));
+        found = await findPlayableLibraryTrack(song).catch(() => null);
+      }
+      if (cancelled.current) return;
+      const track = found ? songQueueTrack(found) : null;
+      if (track) {
+        playTrack(track);
+      } else {
+        showError(`${song.title} is still downloading. Check Activity for progress.`);
+      }
+    } finally {
+      if (!cancelled.current) setWaiting(false);
+    }
+  };
+  return { waiting, start };
+}
+
+function DownloadPlayCover({ song }: { song: SearchItem }) {
+  const { waiting, start } = useDownloadAndPlay(song);
+  const label = waiting ? `Downloading ${song.title}` : `Play ${song.title}`;
+  return (
+    <Tooltip content={label}>
+      <button
+        type="button"
+        className="search-song__cover search-song__play"
+        aria-label={label}
+        disabled={waiting}
+        onClick={() => void start()}
+      >
+        <ReleaseCoverImage src={song.coverUrl} alt="" sizes="3rem" placeholder={coverPlaceholder} />
+        <span className="search-song__play-icon" aria-hidden="true">
+          {waiting ? <DotLoader size="sm" label={null} /> : <Play />}
+        </span>
+      </button>
+    </Tooltip>
+  );
+}
 
 function SongCover({ song, playback }: { song: SearchItem; playback: SongPlayback }) {
   const cover = (
@@ -186,7 +284,11 @@ function SongRow({
     : [];
   return (
     <div className="search-song" role="listitem">
-      <SongCover song={song} playback={playback} />
+      {!playback && canDownload && !song.inLibrary ? (
+        <DownloadPlayCover song={song} />
+      ) : (
+        <SongCover song={song} playback={playback} />
+      )}
       <div className="search-song__copy">
         <span className="search-song__title">
           <Tooltip content={title}>

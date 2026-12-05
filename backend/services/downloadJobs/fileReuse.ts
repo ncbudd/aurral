@@ -1158,6 +1158,41 @@ export type ReuseTrackResult = {
   albumName?: string | null;
 };
 
+/**
+ * The download already under way for the same song, if any: a job that is
+ * downloading, or one still waiting that was queued before this one. Only
+ * earlier jobs count, so two waiting mixes never wait on each other.
+ */
+function findEarlierActiveCopy(
+  track: DownloadTrackInput,
+  options: ReuseTrackOptions,
+): DownloadJob | null {
+  const excluded = new Set(
+    (Array.isArray(options.excludeJobIds) ? options.excludeJobIds : [])
+      .map((id) => String(id || "").trim())
+      .filter(Boolean),
+  );
+  const self = options.existingJobId ? downloadTracker.getJob(options.existingJobId) : null;
+  const selfCreated = Number(self?.createdAt ?? Date.now());
+  const selfId = String(options.existingJobId || "");
+  const isEarlier = (job: DownloadJob) => {
+    const created = Number(job.createdAt ?? 0);
+    return created !== selfCreated ? created < selfCreated : String(job.id) < selfId;
+  };
+  return (
+    sortReusableJobs([
+      ...downloadTracker.getByStatus("downloading"),
+      ...downloadTracker.getByStatus("pending").filter(isEarlier),
+    ]).find(
+      (job) =>
+        !excluded.has(String(job.id || "")) &&
+        String(job.id || "") !== selfId &&
+        !job.upgradeForJobId &&
+        tracksShareMembership(track, job),
+    ) || null
+  );
+}
+
 export async function reuseTrackForPlaylist(
   track: DownloadTrackInput,
   playlistType: string,
@@ -1183,6 +1218,18 @@ export async function reuseTrackForPlaylist(
         deferred: true,
         sourceJobId: activeSource.id,
         reason: "Waiting for an existing acquisition",
+      };
+    }
+  } else if (isFlowPlaylistType(targetPlaylistType)) {
+    // A mix waits for a copy of the same song that is already downloading
+    // (for any list) and then reuses it, instead of downloading its own.
+    const waitFor = findEarlierActiveCopy(track, options);
+    if (waitFor) {
+      return {
+        reused: false,
+        deferred: true,
+        sourceJobId: waitFor.id,
+        reason: "Waiting for the copy already downloading",
       };
     }
   }

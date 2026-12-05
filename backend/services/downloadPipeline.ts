@@ -1,8 +1,10 @@
 import fs from "fs/promises";
 import * as v from "valibot";
 import { asAppError } from "../../lib/errors.ts";
-import { getDownloadClient } from "./download/downloadClientSettings.ts";
+import { getDownloadClient, getUsenetClient } from "./download/downloadClientSettings.ts";
+import { dbOps } from "../db/helpers/index.ts";
 import { logger } from "./logger.ts";
+import { getReviewMode } from "./trackMatching/postDownloadValidator.ts";
 import { downloadPipelineQueue } from "./jobs/queues.ts";
 import {
   downloadTracker,
@@ -87,6 +89,8 @@ export type PipelinePayload = PipelineStep &
     busySince?: number | null;
     delaySeconds?: number;
     workerExits?: number;
+    // LOCAL PATCH (source spread): waiting for a source with room, not searching
+    waitingForSourceRoom?: boolean;
   };
 
 const pipelineStepSchema = v.looseObject({
@@ -183,6 +187,20 @@ async function parkHeldForReview(payload: PipelinePayload, job: DownloadJob | nu
     sourcePath: held.sourcePath,
   });
   if (parked) downloadTracker.setAlbumGrabAttempted(job.id, false);
+  // LOCAL PATCH (automatic review): the held file was the job's best
+  // candidate; the rules decide it now instead of a person.
+  if (parked && getReviewMode() === "auto") {
+    setTimeout(() => {
+      void import("./downloadJobs/blockedJobReview.ts")
+        .then(({ autoResolveBlockedJob }) => autoResolveBlockedJob(job.id))
+        .catch((error) =>
+          logger.warn("downloads", "Automatic review failed", {
+            jobId: job.id,
+            reason: asAppError(error)?.message,
+          }),
+        );
+    }, 0);
+  }
   return parked;
 }
 
@@ -247,18 +265,144 @@ export function buildNextSourcePayload(
   );
   const untried = sources.filter((source) => !tried.has(source.id));
   const fresh = untried.filter((source) => !exhausted.has(source.id));
+  const ordered = [...fresh, ...untried.filter((source) => exhausted.has(source.id))];
+  if (ordered.length === 0) return null;
+  const step = { ...payload, ...sourceSearchReset(), triedSources: [...tried], sourceErrors };
+  // LOCAL PATCH (source spread): a source at its job limit is passed over
+  // for the next one; when every remaining source is full, the step waits.
+  const withRoom = ordered.filter((source) => sourceHasRoom(source.id, payload.jobId));
+  if (withRoom.length === 0) {
+    if (payload.delaySeconds !== SOURCE_FULL_WAIT_SECONDS)
+      logger.info("downloads", "Every remaining download source is at its job limit; waiting", {
+        jobId: payload.jobId,
+        sources: ordered.map((source) => source.id),
+      });
+    if (payload.jobId) pickedSources.delete(payload.jobId);
+    return {
+      ...step,
+      source: null,
+      delaySeconds: SOURCE_FULL_WAIT_SECONDS,
+      waitingForSourceRoom: true,
+    };
+  }
   // Only the first source of a new album download rotates; after it misses, the album falls back
   // in priority order.
   const spread =
     payload?.albumGrab === true && payload.upgrade !== true && tried.size === 0
-      ? pickAlbumShareSource(fresh.map((source) => source.id))
+      ? pickAlbumShareSource(
+          withRoom.filter((source) => !exhausted.has(source.id)).map((source) => source.id),
+        )
       : null;
-  const next = fresh.find((source) => source.id === spread) || fresh[0] || untried[0];
-  if (!next) return null;
-  const step = { ...payload, ...sourceSearchReset(), triedSources: [...tried], sourceErrors };
-  const { id } = next;
-  return { ...step, source: id };
+  const next = withRoom.find((source) => source.id === spread) ?? withRoom[0]!;
+  if (payload.jobId) pickedSources.set(payload.jobId, next.id);
+  return {
+    ...step,
+    source: next.id,
+    waitingForSourceRoom: false,
+    // A step that waited for room searches as soon as it has a source.
+    ...(!payload.source && { delaySeconds: 0 }),
+  };
 }
+
+// LOCAL PATCH (2026-11-24, source spread): per-source limits in integration
+// settings (integrations.<slskd|sabnzbd|nzbget>):
+// - maxJobs: at most this many pipeline steps use the source at once
+//   (unset or 0: no limit);
+// - maxSearches: concurrent Soulseek searches (default DEFAULT_SLSKD_SEARCHES).
+const SOURCE_FULL_WAIT_SECONDS = 30;
+
+function sourceIntegration(id: string): Record<string, unknown> {
+  const key = id === "usenet" ? getUsenetClient().key : id;
+  const integrations = (dbOps.getSettings()?.integrations || {}) as Record<string, unknown>;
+  const entry = integrations[key];
+  return entry && typeof entry === "object" ? (entry as Record<string, unknown>) : {};
+}
+
+function sourceNumber(id: string, field: "maxJobs" | "maxSearches") {
+  const parsed = Number(sourceIntegration(id)[field]);
+  return Number.isFinite(parsed) && parsed > 0 ? Math.floor(parsed) : 0;
+}
+
+// The Soulseek network rate-limits searches, so at most this many Soulseek
+// searches run at once (integrations.slskd.maxSearches, default 2). The limit
+// is checked here, when a step picks its source, so jobs keep starting on
+// other sources while Soulseek is busy.
+export const DEFAULT_SLSKD_SEARCHES = 2;
+export const slskdSearchLimit = () =>
+  sourceNumber("slskd", "maxSearches") || DEFAULT_SLSKD_SEARCHES;
+
+// A step with no source picks one and runs it at once (processSourcePayload),
+// while its stored payload still says source null until the step returns.
+// Steps picking at the same moment would each see the source free, so the
+// source last handed to each job is remembered and counted for a stored step
+// without a source. A job that leaves the queue is forgotten.
+const pickedSources = new Map<string, string>();
+
+// LOCAL PATCH (usenet loop): a step on a Usenet source that has handed
+// nothing to a download client (no client id on its job) keeps its job slot
+// only for NO_CLIENT_SLOT_MS. Past that it no longer counts against the
+// source's maxJobs, so steps stuck searching or re-trying releases cannot
+// hold every slot while nothing downloads.
+export const NO_CLIENT_SLOT_MS = 10 * 60 * 1000;
+const NZB_SOURCE_IDS = new Set(["usenet"]);
+const noClientSince = new Map<string, number>();
+
+function slotExpired(jobId: string | null, source: string | undefined, now: number) {
+  if (!jobId || !source || !NZB_SOURCE_IDS.has(source)) return false;
+  const job = downloadTracker.getJob(jobId);
+  if (!job || job.downloadClientId) {
+    noClientSince.delete(jobId);
+    return false;
+  }
+  const since = noClientSince.get(jobId) ?? now;
+  noClientSince.set(jobId, since);
+  return now - since > NO_CLIENT_SLOT_MS;
+}
+
+function sourceSteps(exceptJobId: string | null) {
+  const steps = downloadPipelineQueue.list().map((entry) => {
+    const jobId = typeof entry.payload?.jobId === "string" ? entry.payload.jobId : null;
+    return { jobId, phase: entry.payload?.phase, stored: entry.payload?.source };
+  });
+  const queued = new Set(steps.map((step) => step.jobId));
+  for (const jobId of pickedSources.keys()) if (!queued.has(jobId)) pickedSources.delete(jobId);
+  for (const jobId of noClientSince.keys()) if (!queued.has(jobId)) noClientSince.delete(jobId);
+  const now = Date.now();
+  return steps
+    .filter((step) => step.jobId !== exceptJobId)
+    .map((step) => ({
+      jobId: step.jobId,
+      phase: step.phase,
+      source:
+        (typeof step.stored === "string" ? step.stored : "") ||
+        (step.jobId ? pickedSources.get(step.jobId) : undefined),
+    }))
+    .filter((step) => !slotExpired(step.jobId, step.source, now));
+}
+
+const countSlskdSearches = (exceptJobId: string | null) =>
+  sourceSteps(exceptJobId).filter((step) => step.phase === "search" && step.source === "slskd")
+    .length;
+
+// Pipeline steps another job has on this source: searching, downloading or polling.
+export function countSourceJobs(source: string, exceptJobId: string | null = null) {
+  return sourceSteps(exceptJobId).filter((step) => step.source === source).length;
+}
+
+function sourceHasRoom(source: string, jobId: string | null | undefined) {
+  if (source === "slskd" && countSlskdSearches(jobId ?? null) >= slskdSearchLimit()) return false;
+  // LOCAL PATCH (direct requests): a person's single song is not held back by
+  // the job limit that spreads bulk work over the sources.
+  if (jobId && downloadTracker.isDirectRequest(downloadTracker.getJob(jobId))) return true;
+  const max = sourceNumber(source, "maxJobs");
+  return max === 0 || countSourceJobs(source, jobId ?? null) < max;
+}
+
+export const resetSourceSpread = () => {
+  resetAlbumShareRotation();
+  pickedSources.clear();
+  noClientSince.clear();
+};
 
 // Bulk album requests all start with the top-ranked album source, so one service carries the whole
 // backlog. A source with `albumShare` set in its integration settings (a whole number, 1 and up)
@@ -287,6 +431,8 @@ export const resetAlbumShareRotation = () => albumShareCredit.clear();
 const sourceSearchReset = () => ({
   ...SEARCH_RESET,
   phase: "search",
+  // a step set up for a new search is searching, whatever the last one did
+  waitingForSourceRoom: false,
   searchId: null,
   searchIds: [],
   candidates: [],
@@ -315,6 +461,7 @@ async function searchByReleaseAfterQuickSearch(
   message: string | null,
 ) {
   const failed = payload.source;
+  pickedSources.delete(job.id);
   const searched = {
     ...payload,
     ...sourceSearchReset(),
@@ -398,6 +545,7 @@ async function failOrTryNextSource(
     downloadTracker.clearSlskdDispatched(job.id);
     return nextPayload;
   }
+  pickedSources.delete(job.id);
   if (payload?.albumGrab === true) {
     return fallbackAlbumGrabToTracks(payload, summarizeSourceErrors(payload, message));
   }
@@ -675,6 +823,8 @@ async function processSourcePayload(payload: PipelinePayload): Promise<PipelineP
   if (payload.busySince) payload = { ...payload, delaySeconds: 0 };
   if (!payload.source) {
     const nextPayload = buildNextSourcePayload(payload, null, null);
+    // Every remaining source is at its job limit: the step waits its turn.
+    if (nextPayload && !nextPayload.source) return nextPayload;
     if (!nextPayload && payload.albumGrab === true) {
       return processSourcePayload(fallbackAlbumGrabToTracks(payload, NO_ALBUM_SOURCE_REASON));
     }

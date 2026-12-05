@@ -45,6 +45,8 @@ import { isRequestedYoutubeAlbum, readYoutubeFile } from "./youtubeEvidence.ts";
 import { scoreTextMatch } from "../providers/metadataRanking.ts";
 import { validateParsedQuality } from "../qualityProfile.ts";
 import { logger } from "../logger.ts";
+import { dbOps } from "../../db/helpers/index.ts";
+import { isSameSongTitle, noteAutoApproval } from "./titleText.ts";
 
 export const POST_DOWNLOAD_DECISIONS = {
   VERIFIED: "VERIFIED",
@@ -65,6 +67,7 @@ type ValidationOptions = {
   albumImport?: boolean;
   release?: ReleaseManifest | null;
   isrcRecordingMbid?: string | null;
+  reviewMode?: ReviewMode;
 };
 
 type ParsedFile = { filePath: string; parsed: IAudioMetadata };
@@ -75,6 +78,130 @@ const STRICT_DURATION_GAP_MS = 1000;
 // Beyond this, a file with the requested title is a different edit, a
 // hidden-track rip, or a different song, never something worth a review.
 const REVIEW_MAX_DURATION_GAP_MS = 30000;
+
+// LOCAL PATCH (automatic review) -----------------------------------------
+// A download the matcher finds credible but not proven used to wait in Review
+// for a person. With reviewMode "auto" (the default) rules decide instead:
+// strong evidence imports it, evidence of the wrong track drops it and the
+// search moves on, and a near miss is kept only as the job's best candidate.
+export const AUTO_REVIEW = Object.freeze({
+  // Plausible length of a song file, so a preview snippet or a whole-album
+  // rip is never accepted on title alone.
+  minSongMs: 45_000,
+  maxSongMs: 20 * 60_000,
+  // Title similarity (0..1, the matcher's own scale) that counts as the same
+  // title when the length cannot be compared.
+  strongTitle: 0.9,
+  // Title similarity the matcher already calls a title match; below it the
+  // file is another song.
+  partialTitle: MATCH_POLICY.minTitleSimilarity,
+  // A near miss kept as the job's best candidate needs at least this.
+  bestCandidateTitle: 0.8,
+  // A spelling variant ("Stade"/"State") scores as this title similarity.
+  spellingVariantTitle: 0.95,
+});
+
+export type ReviewMode = "auto" | "manual";
+
+export function getReviewMode(): ReviewMode {
+  try {
+    return dbOps.getSettings()?.playlistWorker?.reviewMode === "manual" ? "manual" : "auto";
+  } catch {
+    return "auto";
+  }
+}
+
+export type AutoReviewOutcome = "approve" | "deny" | "best-candidate";
+export type AutoReview = { outcome: AutoReviewOutcome; rule: string };
+
+// Contradictions that say nothing about which version of the song it is.
+const NON_VERSION_CONTRADICTIONS = new Set([
+  "duration",
+  "title",
+  "filename-title",
+  "sibling-track-index",
+  "implausible-file",
+  "artist",
+  "recording-mbid",
+]);
+
+const plainText = (value: unknown) =>
+  String(value || "")
+    .normalize("NFKD")
+    .replace(/\p{M}+/gu, "")
+    .toLowerCase()
+    .replace(/&/g, " and ")
+    .replace(/[^\p{L}\p{N}]+/gu, " ")
+    .trim();
+
+export function classifyAutoReview({
+  contradictions,
+  evidence,
+  titleSimilarity,
+  durationGapMs,
+  maxDurationGapMs,
+  actualDurationMs,
+  fileTitles,
+  requestedTitle,
+  fileArtists,
+  requestedArtists,
+  locationText,
+}: {
+  contradictions: string[];
+  evidence: string[];
+  titleSimilarity: number;
+  durationGapMs: number | null;
+  maxDurationGapMs: number;
+  actualDurationMs: number | null;
+  fileTitles: (string | null | undefined)[];
+  requestedTitle: string | null | undefined;
+  fileArtists: (string | null | undefined)[];
+  requestedArtists: (string | null | undefined)[];
+  locationText: string;
+}): AutoReview {
+  const deny = (rule: string): AutoReview => ({ outcome: "deny", rule });
+  const approve = (rule: string): AutoReview => ({ outcome: "approve", rule });
+  const title = Math.max(
+    Number(titleSimilarity) || 0,
+    fileTitles.some((entry) => isSameSongTitle(entry, requestedTitle))
+      ? AUTO_REVIEW.spellingVariantTitle
+      : 0,
+  );
+  const wanted = requestedArtists.map(plainText).filter((name) => name.length >= 2);
+  const tagged = fileArtists.map(plainText).filter(Boolean);
+  const artistMatches =
+    evidence.includes("artist") ||
+    tagged.some((name) =>
+      wanted.some((artist) => name === artist || name.startsWith(`${artist} `)),
+    );
+  const noArtistTag = tagged.length === 0;
+  const where = ` ${plainText(locationText)} `;
+  const artistInPath = wanted.some((artist) => artist.length >= 3 && where.includes(` ${artist} `));
+  const lengthKnown = durationGapMs != null;
+  const lengthMatches = lengthKnown && durationGapMs <= maxDurationGapMs;
+  const length = Number(actualDurationMs) || 0;
+
+  if (length > 0 && length < AUTO_REVIEW.minSongMs) return deny("file is too short to be the song");
+  if (length > AUTO_REVIEW.maxSongMs) return deny("file is too long to be one song");
+  if (contradictions.includes("implausible-file")) return deny("file is not plausible audio");
+  if (contradictions.includes("recording-mbid")) return deny("file is tagged as another recording");
+  const version = contradictions.find((entry) => !NON_VERSION_CONTRADICTIONS.has(entry));
+  if (version) return deny(`file is a different version (${version})`);
+  if (contradictions.includes("artist")) return deny("file names a different artist");
+  if (lengthKnown && !lengthMatches && !evidence.includes("recording-mbid"))
+    return deny("file length is off by more than the tolerance");
+  if (title < AUTO_REVIEW.partialTitle) return deny("file title is another song");
+
+  if (!lengthKnown && artistMatches && title >= AUTO_REVIEW.strongTitle && length > 0)
+    return approve("artist+title match, length unknown");
+  if (lengthMatches && artistMatches) return approve("length+artist match, title close");
+  if (noArtistTag && artistInPath && title >= AUTO_REVIEW.strongTitle && lengthMatches)
+    return approve("title+length match, artist from folder");
+  if ((artistMatches || (noArtistTag && artistInPath)) && title >= AUTO_REVIEW.bestCandidateTitle)
+    return { outcome: "best-candidate", rule: "artist+title close, kept as best candidate" };
+  return deny("evidence too weak to accept");
+}
+// -------------------------------------------------------------------------
 
 function readTagText(value: unknown) {
   return String(value || "").trim() || null;
@@ -519,6 +646,66 @@ export async function validateDownloadedTrackFile({
       : reviewable && !automaticUpgrade
         ? POST_DOWNLOAD_DECISIONS.AMBIGUOUS
         : POST_DOWNLOAD_DECISIONS.CONFLICTED;
+  // LOCAL PATCH (automatic review): a file that would wait for a person is
+  // decided by rules. An upgrade or replacement of a file the Library has
+  // keeps the strict path: it is never accepted on weaker evidence.
+  const autoReview =
+    decision === POST_DOWNLOAD_DECISIONS.AMBIGUOUS &&
+    !trackRequest.upgradeForJobId &&
+    !trackRequest.manualReplacementSearch &&
+    (options.reviewMode ?? getReviewMode()) === "auto"
+      ? classifyAutoReview({
+          contradictions: verification.contradictions,
+          evidence: verification.evidence,
+          titleSimilarity: verification.titleSimilarity,
+          durationGapMs: verification.durationGapMs ?? null,
+          maxDurationGapMs,
+          actualDurationMs,
+          fileTitles: [actual.title, actual.cleanedTitle, filenameTitle],
+          requestedTitle: trackRequest.trackName,
+          fileArtists: actual.artists,
+          requestedArtists,
+          locationText: [
+            actual.path,
+            rawString(actual.raw?.file),
+            rawString(actual.raw?.filename),
+            rawString(actual.raw?.title),
+            rawString(actual.raw?.releaseTitle),
+            rawString(actual.raw?.directory),
+          ]
+            .filter(Boolean)
+            .join(" "),
+        })
+      : null;
+  if (autoReview && autoReview.outcome !== "best-candidate") {
+    logger.info("matcher", `Automatic review ${autoReview.outcome}: ${autoReview.rule}`, {
+      artist: trackRequest.artistName,
+      track: trackRequest.trackName,
+      file: actual.filename,
+      source,
+    });
+    if (autoReview.outcome === "approve")
+      noteAutoApproval(trackRequest.artistName, trackRequest.trackName, autoReview.rule);
+    const approved = autoReview.outcome === "approve";
+    return {
+      decision: approved ? POST_DOWNLOAD_DECISIONS.VERIFIED : POST_DOWNLOAD_DECISIONS.CONFLICTED,
+      valid: approved,
+      blocked: false,
+      reason: approved ? null : `denied automatically: ${autoReview.rule}`,
+      autoReview,
+      contradictions,
+      filePath,
+      source,
+      distance: 1 - verification.score,
+      recommendation: approved ? "strong" : "none",
+      native: verification,
+      actualDurationMs,
+      quality: quality.quality,
+      strict,
+      actual: { tags: actual, durationMs: actualDurationMs },
+      parsedTags: actual,
+    };
+  }
   const reviewReason =
     decision !== POST_DOWNLOAD_DECISIONS.VERIFIED && reviewable
       ? describeReviewReason({
@@ -552,6 +739,7 @@ export async function validateDownloadedTrackFile({
     valid: decision === POST_DOWNLOAD_DECISIONS.VERIFIED,
     blocked: decision === POST_DOWNLOAD_DECISIONS.AMBIGUOUS,
     reason,
+    autoReview,
     contradictions,
     filePath,
     source,

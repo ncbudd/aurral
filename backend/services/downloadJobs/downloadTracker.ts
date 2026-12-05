@@ -26,6 +26,8 @@ import { flowPlaylistConfig } from "../playlists/flowPlaylistConfig.ts";
 import { isPlaylistOwnerActive } from "./playlistOwnerStatus.ts";
 import { isDownloadOwnerProcess, requestDownloadOwner } from "./downloadOwnerClient.ts";
 import { logger } from "../logger.ts";
+import { unknownList } from "../../../lib/unknownList.ts";
+import { isSameSongTitle, takeAutoApproval } from "../trackMatching/titleText.ts";
 import { getShareDownload } from "../shareLinks/downloadStore.ts";
 import { getFriendLibraryDownload } from "../friendLibraries/friendLibraryStore.ts";
 import { recordAlbumGrabQueued, recordAlbumTrackState } from "../albumGrabActivity.ts";
@@ -83,6 +85,8 @@ export type DownloadCause = {
   kind: JobCause["kind"] | "upgrade" | "flow";
   playlistId: string | null;
 };
+// A request group of at most this many songs is a person's request, not a bulk grab.
+export const DIRECT_REQUEST_MAX_GROUP = 3;
 const storedMediaQualitySchema = v.object({
   format: lenient(v.optional(v.string())),
   bitrate: lenient(v.optional(v.number())),
@@ -99,6 +103,140 @@ const mediaForCompletedPathStmt = db.prepare<
   ORDER BY (source != 'flow') DESC, (source = 'aurral') DESC, id
   LIMIT 1
 `);
+
+// LOCAL PATCH (redownload loop): every download of a wanted track that ends
+// held for review or failed is one attempt. The ledger outlives the job, so
+// cancelling, denying, or removing a job does not reset it, and no automatic
+// path can search one song forever.
+// Created here, not in migrations: migrations are numbered by position, so a
+// fork-only migration would shift upstream's next one. IF NOT EXISTS is safe
+// to run on every start.
+db.exec(`
+  CREATE TABLE IF NOT EXISTS download_track_attempts (
+    track_key TEXT NOT NULL,
+    job_id TEXT NOT NULL,
+    outcome TEXT NOT NULL,
+    attempted_at INTEGER NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS idx_download_track_attempts_key
+    ON download_track_attempts (track_key, attempted_at);
+  CREATE INDEX IF NOT EXISTS idx_download_track_attempts_job
+    ON download_track_attempts (job_id);
+`);
+export const TRACK_ATTEMPT_LIMIT = 6;
+export const TRACK_ATTEMPT_WINDOW_MS = 24 * 60 * 60 * 1000;
+export const NEEDS_ATTENTION_REASON =
+  "Needs attention: this song was downloaded too many times without a usable file. Search for it manually.";
+const insertTrackAttemptStmt = db.prepare<[string, string, string, number]>(
+  "INSERT INTO download_track_attempts (track_key, job_id, outcome, attempted_at) VALUES (?, ?, ?, ?)",
+);
+const countTrackAttemptsStmt = db.prepare<[string, number], { count: number }>(
+  "SELECT COUNT(*) AS count FROM download_track_attempts WHERE track_key = ? AND attempted_at > ?",
+);
+const countJobAttemptsStmt = db.prepare<[string, string], { count: number }>(
+  "SELECT COUNT(*) AS count FROM download_track_attempts WHERE job_id = ? AND outcome = ?",
+);
+const clearTrackAttemptsStmt = db.prepare<[string]>(
+  "DELETE FROM download_track_attempts WHERE track_key = ?",
+);
+
+const attemptKeyPart = (value: unknown) =>
+  String(value || "")
+    .normalize("NFKD")
+    .replace(/\p{M}+/gu, "")
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}]+/gu, " ")
+    .trim();
+
+// One song of one artist, whatever album, source, or job asks for it.
+export function trackAttemptKey(
+  track: { artistName?: string | null; trackName?: string | null } | null | undefined,
+) {
+  const artist = attemptKeyPart(track?.artistName);
+  const title = attemptKeyPart(track?.trackName);
+  return artist && title ? `${artist}\u0000${title}` : null;
+}
+
+const ACTIVE_SONG_STATUSES = new Set(["pending", "downloading", "cancel_requested", "blocked"]);
+const SAME_SONG_GAP_MS = 3000;
+
+// LOCAL PATCH (same-song requests): a library job already working on this
+// song, whatever decoration its title carries ("Sunflower" and "Sunflower
+// (Spider-Man: Into the Spider-Verse)"), when the lengths agree or one is
+// unknown. A version such as "(Live)" is another song.
+export function findActiveSameSongJob(
+  jobs: Iterable<DownloadJob>,
+  track: {
+    artistName?: string | null;
+    trackName?: string | null;
+    trackMbid?: string | null;
+    albumMbid?: string | null;
+    requestGroupId?: string | null;
+    durationMs?: unknown;
+  },
+) {
+  const artist = attemptKeyPart(track.artistName);
+  if (!artist || !track.trackName) return null;
+  const length = Number(track.durationMs) || 0;
+  for (const job of jobs) {
+    if (job.playlistType !== "library" || job.upgradeForJobId) continue;
+    if (!ACTIVE_SONG_STATUSES.has(job.status)) continue;
+    if (attemptKeyPart(job.artistName) !== artist) continue;
+    if (job.trackMbid && track.trackMbid && job.trackMbid !== track.trackMbid) continue;
+    // Two album requests for the same song on different albums each fill
+    // their own album; a track request (no album) joins either.
+    const jobAlbum = String(job.albumMbid || "").toLowerCase();
+    const trackAlbum = String(track.albumMbid || "").toLowerCase();
+    if (jobAlbum && trackAlbum && jobAlbum !== trackAlbum) continue;
+    // Two separate album requests already find each other's jobs by album;
+    // this joins a request to work it did not start itself.
+    if (job.requestGroupId && track.requestGroupId && job.requestGroupId !== track.requestGroupId)
+      continue;
+    if (!isSameSongTitle(job.trackName, track.trackName)) continue;
+    const other = Number(job.durationMs) || 0;
+    if (length > 0 && other > 0 && Math.abs(length - other) > SAME_SONG_GAP_MS) continue;
+    return job;
+  }
+  return null;
+}
+
+export function countTrackAttempts(
+  track: { artistName?: string | null; trackName?: string | null } | null | undefined,
+  now = Date.now(),
+) {
+  const key = trackAttemptKey(track);
+  return key ? (countTrackAttemptsStmt.get(key, now - TRACK_ATTEMPT_WINDOW_MS)?.count ?? 0) : 0;
+}
+
+export const isTrackAttemptCapped = (
+  track: { artistName?: string | null; trackName?: string | null } | null | undefined,
+  now = Date.now(),
+) => countTrackAttempts(track, now) >= TRACK_ATTEMPT_LIMIT;
+
+export const countJobAttempts = (jobId: string, outcome: "blocked" | "failed") =>
+  countJobAttemptsStmt.get(jobId, outcome)?.count ?? 0;
+
+// A person searching for the song again starts its count over.
+export function clearTrackAttempts(
+  track: { artistName?: string | null; trackName?: string | null } | null | undefined,
+) {
+  const key = trackAttemptKey(track);
+  if (key) clearTrackAttemptsStmt.run(key);
+}
+
+function recordTrackAttempt(job: DownloadJob, outcome: "blocked" | "failed") {
+  if (job.upgradeForJobId) return;
+  const key = trackAttemptKey(job);
+  if (!key) return;
+  try {
+    insertTrackAttemptStmt.run(key, job.id, outcome, Date.now());
+  } catch (error) {
+    logger.warn("downloads", "Could not record a download attempt", {
+      jobId: job.id,
+      reason: asAppError(error)?.message,
+    });
+  }
+}
 
 type PendingOptions = { asRetryCycle?: boolean; cause?: JobCause };
 type QualityUpdate = {
@@ -117,6 +255,8 @@ type AddJobOptions = {
   saved?: boolean;
   startedByPlaylist?: string | null;
   cause?: JobCause;
+  // A job recording a file already in place is no download attempt.
+  skipAttemptCap?: boolean;
 };
 type SourceCandidate<Source extends PipelinePayload["source"]> =
   Extract<PipelinePayload, { source: Source }> extends { candidates?: (infer Candidate)[] | null }
@@ -441,6 +581,79 @@ const selectPendingByOwnerStmt = db.prepare<[number, string], DownloadJobsRow>(`
     AND owner_type = ?
   ORDER BY queue_rank ASC, created_at ASC, rowid ASC
 `);
+const selectPendingPrioritizedStmt = db.prepare<[string, string], DownloadJobsRow>(`
+  SELECT * FROM ${JOBS_TABLE}
+  WHERE status = 'pending' AND manual_replacement_search = 0
+    AND (owner_id IN (SELECT value FROM json_each(?)) OR owner_type IN (SELECT value FROM json_each(?)))
+  ORDER BY retry_cycle ASC, queue_rank ASC, created_at ASC, rowid ASC
+`);
+const selectPendingDirectRequestCandidatesStmt = db.prepare<[], DownloadJobsRow>(`
+  SELECT * FROM ${JOBS_TABLE}
+  WHERE status = 'pending' AND manual_replacement_search = 0
+    AND cause = 'request' AND request_kind = 'track' AND owner_type = 'library'
+    AND (upgrade_for_job_id IS NULL OR upgrade_for_job_id = '')
+  ORDER BY retry_cycle ASC, queue_rank ASC, created_at ASC, rowid ASC
+`);
+const selectPendingFreshRequestsStmt = db.prepare<[], DownloadJobsRow>(`
+  SELECT * FROM ${JOBS_TABLE}
+  WHERE status = 'pending' AND manual_replacement_search = 0 AND retry_cycle = 0
+    AND cause = 'request'
+  ORDER BY queue_rank ASC, created_at ASC, rowid ASC
+`);
+const selectPendingFreshFlowsStmt = db.prepare<[], DownloadJobsRow>(`
+  SELECT * FROM ${JOBS_TABLE}
+  WHERE status = 'pending' AND manual_replacement_search = 0 AND retry_cycle = 0
+    AND owner_type != 'library'
+  ORDER BY queue_rank ASC, created_at ASC, rowid ASC
+`);
+const countPendingByPlaylistStmt = db.prepare<[string, string], { count: number }>(
+  `SELECT COUNT(*) AS count FROM ${JOBS_TABLE} WHERE status = 'pending' AND (owner_id = ? OR owner_type = ?)`,
+);
+const countRequestGroupStmt = db.prepare<[string], { count: number }>(
+  `SELECT COUNT(*) AS count FROM ${JOBS_TABLE} WHERE request_group_id = ?`,
+);
+db.function("aurral_name_key", { deterministic: true }, (value: unknown) => attemptKeyPart(value));
+const LIBRARY_JOB_SQL = `COALESCE(NULLIF(owner_type, ''), owner_id) = 'library'
+   AND (upgrade_for_job_id IS NULL OR upgrade_for_job_id = '')`;
+const liveActiveArtistJobsStmt = db.prepare<[string], DownloadJobsRow>(
+  `SELECT * FROM ${JOBS_TABLE}
+   WHERE status IN ('pending', 'downloading', 'cancel_requested', 'blocked')
+     AND ${LIBRARY_JOB_SQL}
+     AND aurral_name_key(artist_name) = ?
+   ORDER BY created_at ASC, rowid ASC`,
+);
+const liveAlbumNameJobsStmt = db.prepare<[string, string], DownloadJobsRow>(
+  `SELECT * FROM ${JOBS_TABLE}
+   WHERE ${LIBRARY_JOB_SQL}
+     AND aurral_name_key(album_name) = ?
+     AND aurral_name_key(artist_name) IN (SELECT value FROM json_each(?))
+   ORDER BY created_at ASC, rowid ASC`,
+);
+const nameKeys = (names: unknown[]) => [...new Set(names.map(attemptKeyPart).filter(Boolean))];
+const localeLower = (value: unknown) => String(value || "").toLocaleLowerCase();
+db.function("aurral_locale_lower", { deterministic: true }, localeLower);
+const OPEN_TRACK_STATUSES = JOB_STATUSES.filter(
+  (status) => status !== "done" && status !== "failed",
+);
+type OpenTrackQuery = { statuses: string; mbid: string; artist: string; track: string };
+const liveOpenLibraryTrackJobStmt = db.prepare<[OpenTrackQuery], DownloadJobsRow>(
+  `SELECT * FROM ${JOBS_TABLE}
+   WHERE status IN (SELECT value FROM json_each(@statuses))
+     AND COALESCE(NULLIF(owner_type, ''), owner_id) = 'library'
+     AND CASE WHEN @mbid != ''
+       THEN track_mbid = @mbid
+       ELSE aurral_locale_lower(artist_name) = @artist AND aurral_locale_lower(track_name) = @track
+     END
+   ORDER BY created_at ASC, rowid ASC
+   LIMIT 1`,
+);
+type OpenTrackInput = { trackMbid?: unknown; artistName?: unknown; trackName?: unknown };
+const openTrackQuery = ({ trackMbid, artistName, trackName }: OpenTrackInput): OpenTrackQuery => ({
+  statuses: JSON.stringify(OPEN_TRACK_STATUSES),
+  mbid: trackMbid ? String(trackMbid) : "",
+  artist: localeLower(artistName),
+  track: localeLower(trackName),
+});
 const failUnreadableJobsStmt = db.prepare(`
   UPDATE ${JOBS_TABLE} SET status = 'failed', final_path = NULL
   WHERE (status = 'done' AND coalesce(final_path, '') = '')
@@ -1005,6 +1218,7 @@ export class DownloadTracker {
   declare slskdDispatched: Set<string>;
   declare pendingWorkListener: (() => unknown) | null;
   declare pendingWorkAnnounced: boolean;
+  declare prioritizedPlaylists: Map<string, number>;
 
   constructor({
     enqueuePipeline = (payload) => downloadPipelineQueue.enqueue(payload),
@@ -1015,6 +1229,7 @@ export class DownloadTracker {
       ? null
       : () => requestDownloadOwner("startIfPending", []);
     this.pendingWorkAnnounced = false;
+    this.prioritizedPlaylists = new Map();
     if (isDownloadOwnerProcess()) this._load();
   }
 
@@ -1659,6 +1874,20 @@ export class DownloadTracker {
     if (!artistName || !trackName) {
       return null;
     }
+    // LOCAL PATCH (redownload loop): a song downloaded too often without a
+    // usable file gets no new automatic download until someone searches for it.
+    if (
+      playlistType === "library" &&
+      !options.saved &&
+      !options.skipAttemptCap &&
+      isTrackAttemptCapped({ artistName, trackName })
+    ) {
+      logger.warn("downloads", "Skipped a download for a song that needs attention", {
+        artistName,
+        trackName,
+      });
+      return null;
+    }
     const playlistId = options?.playlistId || playlistType;
     const job: DownloadJob = {
       id,
@@ -1717,7 +1946,7 @@ export class DownloadTracker {
     const id = this.addJob(
       { ...track, reason: track?.reason || "Aurral library track" },
       "library",
-      { playlistId: "library" },
+      { playlistId: "library", skipAttemptCap: true },
     );
     if (!id || !this.setDone(id, resolvedPath, track?.albumName)) return null;
     return this.getJob(id);
@@ -2051,13 +2280,46 @@ export class DownloadTracker {
     return job?.status === "pending" && this.isSlskdDispatched(job.id);
   }
 
+  // Lists someone just pressed play on: their waiting songs download before anything else.
+  // Kept in memory for 30 minutes; the owner process is the only one that picks jobs.
+  prioritizePlaylist(playlistId: string, ttlMs = 30 * 60 * 1000) {
+    const key = String(playlistId || "").trim();
+    if (!key) return 0;
+    this.prioritizedPlaylists.set(key, Date.now() + ttlMs);
+    return countPendingByPlaylistStmt.get(key, key)?.count ?? 0;
+  }
+
+  // LOCAL PATCH (direct requests): a song someone asked for (a request app,
+  // the API "Get song"), as opposed to bulk work. Bulk grabs create requests
+  // too (cause "request"), so the cause alone cannot tell them apart; a
+  // direct request is a track-kind request, outside any playlist or flow,
+  // whose request group holds at most DIRECT_REQUEST_MAX_GROUP songs. Album
+  // requests (requestKind "album") and the many songs of a bulk request
+  // share a larger group and are not direct.
+  isDirectRequest(job: DownloadJob | null | undefined, groupSizes?: Map<string, number>) {
+    if (!job || job.cause?.kind !== "request" || job.upgradeForJobId) return false;
+    if (String(job.playlistType || "library") !== "library") return false;
+    if (job.requestKind !== "track") return false;
+    const group = job.requestGroupId;
+    if (!group) return true;
+    let size = groupSizes?.get(group);
+    if (size === undefined) {
+      size = countRequestGroupStmt.get(group)?.count ?? 0;
+      groupSizes?.set(group, size);
+    }
+    return size <= DIRECT_REQUEST_MAX_GROUP;
+  }
+
   getNextPendingMatching(
     predicate: ((job: DownloadJob) => boolean) | null = null,
     lastPlaylistType: string | null = null,
   ) {
     const accepts = typeof predicate === "function" ? predicate : () => true;
     const owner = lastPlaylistType ? String(lastPlaylistType) : "";
-    const pickFirst = (rows: IterableIterator<DownloadJobsRow>) => {
+    const pickFirst = (
+      rows: IterableIterator<DownloadJobsRow>,
+      extraFilter?: (job: DownloadJob) => boolean,
+    ) => {
       for (const row of rows) {
         if (
           !row.id ||
@@ -2069,6 +2331,7 @@ export class DownloadTracker {
         }
         const job = rowToJob(row);
         if (
+          (!extraFilter || extraFilter(job)) &&
           isPipelinePayloadActive({
             jobId: job.id,
             playlistId: job.playlistId || job.playlistType,
@@ -2081,6 +2344,31 @@ export class DownloadTracker {
       }
       return null;
     };
+    if (this.prioritizedPlaylists.size > 0) {
+      const now = Date.now();
+      for (const [key, until] of this.prioritizedPlaylists) {
+        if (until <= now) this.prioritizedPlaylists.delete(key);
+      }
+      if (this.prioritizedPlaylists.size > 0) {
+        const keys = JSON.stringify([...this.prioritizedPlaylists.keys()]);
+        const prioritized = pickFirst(selectPendingPrioritizedStmt.iterate(keys, keys));
+        if (prioritized) return prioritized;
+      }
+    }
+    // LOCAL PATCH (direct requests): a person's single-song request, fresh or
+    // retried, goes before everything else except a playing list.
+    const groupSizes = new Map<string, number>();
+    const direct = pickFirst(selectPendingDirectRequestCandidatesStmt.iterate(), (job) =>
+      this.isDirectRequest(job, groupSizes),
+    );
+    if (direct) return direct;
+    // LOCAL PATCH (2026-11-21): direct requests (cause "request": voice,
+    // request apps, Aurral search/album requests) jump ahead of playlist/flow backlogs.
+    const freshRequest = pickFirst(selectPendingFreshRequestsStmt.iterate());
+    if (freshRequest) return freshRequest;
+    // ...then flow mixes (Discover Weekly, mood mixes): small and time-sensitive.
+    const freshFlow = pickFirst(selectPendingFreshFlowsStmt.iterate());
+    if (freshFlow) return freshFlow;
     for (const retryCycle of [0, 1]) {
       if (owner) {
         if (hasOtherPendingOwnerStmt.get(retryCycle, owner, retryCycle, owner)) {
@@ -2207,6 +2495,10 @@ export class DownloadTracker {
     job.retryCycle = false;
     job.error = null;
     job.completedAt = Date.now();
+    // LOCAL PATCH (automatic review): say why a file was accepted without a
+    // person, so the history shows it.
+    const autoRule = takeAutoApproval(job.artistName, job.trackName);
+    if (autoRule) job.reason = `accepted automatically: ${autoRule}`;
     this._setAlbumGrabFailures(job, 0);
     const previousPath = job.finalPath;
     const resolvedPath = path.resolve(finalPath);
@@ -2279,6 +2571,7 @@ export class DownloadTracker {
   setFailed(id: string, error: string | Error | null) {
     const job = this.getJob(id);
     if (!job || this._isCancelledAlbumJob(job)) return false;
+    const previousStatus = job.status;
     this.clearSlskdPipelineState(id, { clearDownloadMetadata: false });
     job.status = "failed";
     job.retryCycle = false;
@@ -2286,12 +2579,15 @@ export class DownloadTracker {
     this._setAlbumGrabFailures(job, 0);
     job.error = typeof error === "string" ? error : (error && error.message) || null;
     this._update(job);
+    if (previousStatus !== "failed" && !job.error?.includes(NEEDS_ATTENTION_REASON))
+      recordTrackAttempt(job, "failed");
     return true;
   }
 
   setBlocked(id: string, error: string | Error | null, stagingPath: string | null = null) {
     const job = this.getJob(id);
     if (!job || this._isCancelledAlbumJob(job)) return false;
+    const previousStatus = job.status;
     this.clearSlskdPipelineState(id, { clearDownloadMetadata: false });
     job.status = "blocked";
     job.retryCycle = false;
@@ -2299,6 +2595,7 @@ export class DownloadTracker {
     job.error = typeof error === "string" ? error : (error && error.message) || null;
     if (stagingPath) job.stagingPath = stagingPath;
     this._update(job);
+    if (previousStatus !== "blocked") recordTrackAttempt(job, "blocked");
     return true;
   }
 
@@ -2404,6 +2701,31 @@ export class DownloadTracker {
         keys.has(albumMbidKey(job.albumMbid)),
       ),
     );
+  }
+
+  // LOCAL PATCH (request stall): the library jobs still working on a song of
+  // this artist, the only ones findActiveSameSongJob can return.
+  getActiveLibraryJobsByArtist(artistName: string | null | undefined) {
+    const key = attemptKeyPart(artistName);
+    return key ? this._toJobs(liveActiveArtistJobsStmt.all(key)) : [];
+  }
+
+  // LOCAL PATCH (request stall): the library jobs naming this album and one
+  // of these artists, whatever album ID they carry.
+  getLibraryJobsNamingAlbum(albumName: string | null | undefined, artistNames: unknown[]) {
+    const artists = nameKeys(unknownList(artistNames));
+    if (artists.length === 0) return [];
+    return this._toJobs(
+      liveAlbumNameJobsStmt.all(attemptKeyPart(albumName), JSON.stringify(artists)),
+    );
+  }
+
+  // LOCAL PATCH (requests stall): the first library job of this song that is
+  // not done or failed, by recording ID when one is given, else by artist and
+  // title in lower case.
+  findOpenLibraryTrackJob(track: OpenTrackInput) {
+    const row = liveOpenLibraryTrackJobStmt.get(openTrackQuery(track));
+    return row ? this._toJob(row) : null;
   }
 
   getAll() {
@@ -2618,6 +2940,7 @@ export class DownloadTracker {
     discardReviewFiles(jobs);
     this.slskdDispatched.clear();
     deleteAllStmt.run();
+    db.prepare("DELETE FROM download_track_attempts").run();
     clearRejectedSources();
     return jobs.length;
   }

@@ -4,6 +4,7 @@ import { dbOps } from "../db/helpers/index.ts";
 import { asAppError } from "../../lib/errors.ts";
 import { readMany, readOne } from "./integrationData.ts";
 import { unknownList } from "../../lib/unknownList.ts";
+import { fetchNzbOnce, nzbCacheKey } from "./indexerGrabGuard.ts";
 import {
   isUsenetClientKey,
   normalizeBaseUrl,
@@ -502,10 +503,25 @@ export class ProwlarrClient {
     {
       indexerId = null,
       indexer = "",
-    }: { indexerId?: string | number | null; indexer?: string | null } = {},
+      guid = null,
+    }: {
+      indexerId?: string | number | null;
+      indexer?: string | null;
+      guid?: string | null;
+    } = {},
   ) {
     const url = String(downloadUrl || "").trim();
     if (!url) throw new Error("No Usenet release URL available");
+    // one fetch per NZB: indexers ban accounts that download one repeatedly
+    return fetchNzbOnce(nzbCacheKey(url, guid), () =>
+      this.fetchNzbFromIndexer(url, { indexerId, indexer }),
+    );
+  }
+
+  private async fetchNzbFromIndexer(
+    url: string,
+    { indexerId, indexer }: { indexerId: string | number | null; indexer: string | null },
+  ) {
     const limitKey = String(indexerId ?? "").trim();
     const limitedUntil = nzbLimitedUntil.get(limitKey) || 0;
     if (limitKey && limitedUntil > Date.now()) throw nzbLimitError(indexer, limitedUntil);

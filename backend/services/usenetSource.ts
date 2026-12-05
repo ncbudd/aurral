@@ -26,6 +26,7 @@ import { logger } from "./logger.ts";
 import { getPathMappings, resolveLocalPath } from "./pathMappings.ts";
 import { mergeSearchResults } from "./pipelineHelpers.ts";
 import { prowlarrClient } from "./prowlarrClient.ts";
+import { recordReleaseBad, recordReleaseSent, releaseKnownBad } from "./indexerGrabGuard.ts";
 import { orderAdvertisedQualityCandidates } from "./qualityProfileModel.ts";
 import { getQualityProfile } from "./qualityProfile.ts";
 import { releaseIdentity } from "./tidarrClient.ts";
@@ -174,8 +175,13 @@ function nzbSource(id: NzbSourceId) {
     };
     // A release is the exact tracklist, so an album with another track count cannot fill it.
     const trackCount = albumGrab ? album.tracks.length : 0;
+    // LOCAL PATCH (usenet loop): a release the indexer-grab guard rejects
+    // (failed or had no audio this week) is left out before ranking, so a job
+    // picks the next release, then the next source, instead of choosing the
+    // same rejected ones again and again.
     const allowed = (release: UsenetRelease) =>
       !denied.has(releaseIdentity(release.guid)) &&
+      !releaseKnownBad(releaseIdentity(release.guid) || String(release.downloadUrl || "")) &&
       (!trackCount || release.tracks == null || release.tracks === trackCount);
     const found: UsenetRelease[] = [];
     const seen = new Set<string>();
@@ -250,6 +256,11 @@ function nzbSource(id: NzbSourceId) {
         const client = tidarr ? getDownloadClient("tidarr") : getUsenetClient(indexerClient);
         if (indexerClient && !client.isConfigured())
           throw new DownloadSourceError(`${client.name} is not set up`);
+        // a release that failed or had no audio this week fails again: no job
+        // downloads it a second time
+        const identity = releaseIdentity(release.guid) || String(release.downloadUrl || "");
+        if (releaseKnownBad(identity))
+          throw new DownloadSourceError("This release already failed or had no audio this week");
         try {
           const nzb = tidarr
             ? await getDownloadClient("tidarr").fetchNzb(release.guid)
@@ -260,7 +271,9 @@ function nzbSource(id: NzbSourceId) {
             dupeKey: `aurral-${path.basename(directory)}`,
             dupeScore: release.score ?? 0,
           });
-          return { pending: `${client.key}:${nzbId}` };
+          const pending = `${client.key}:${nzbId}`;
+          recordReleaseSent(identity, pending);
+          return { pending };
         } catch (error) {
           logger.warn("usenet", "Usenet release could not be sent to the download client", {
             client: client.key,
@@ -280,13 +293,18 @@ function nzbSource(id: NzbSourceId) {
       if (!item) {
         if (await client.getQueueItem(nzbId)) return { done: false };
         item = await client.getHistoryItem(nzbId);
-        if (!item) throw new DownloadSourceError(`The ${label} download left the download client`);
+        if (!item) {
+          throw new DownloadSourceError(`The ${label} download left the download client`);
+        }
       }
       const state = historyState(item);
       if (state === "pending") return { done: false };
-      if (state === "failed")
+      if (state === "failed") {
+        recordReleaseBad(pendingId);
         throw new Failed(`${label} download failed: ${item.Status || item.status || "failed"}`);
+      }
       const files = await handOver(item, client.key, directory);
+      if (files === 0) recordReleaseBad(pendingId);
       await client
         .deleteHistoryItem(nzbId, { deleteFiles: true, historyItem: item })
         .catch((error: unknown) =>

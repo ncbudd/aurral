@@ -615,7 +615,11 @@ export async function planTagFill(
     }
     resolved = await albums.get(key);
   } catch {
-    albums.delete(key);
+    // LOCAL PATCH (ingest speed): the failed lookup stays in `albums`, so the
+    // album's other files, which arrive one after another, share its failure
+    // instead of each repeating the whole chain of searches and album reads
+    // (about four requests at the provider's one-a-second pace). The map lives
+    // for one slice of the operation, so the next slice asks again.
     return { reason: "Metadata provider unavailable. Tags unchanged." };
   }
   if (!resolved)

@@ -1717,7 +1717,7 @@ export function getUntaggedLibraryAlbums({ retry = false }: { retry?: boolean } 
       Pick<LibraryAlbumsRow, "id" | "title"> & {
         releaseDate: string | null;
         artistName: string;
-        artistMbid: string;
+        artistMbid: string | null;
         lookedUpFor: string | null;
       }
     >(
@@ -1726,7 +1726,7 @@ export function getUntaggedLibraryAlbums({ retry = false }: { retry?: boolean } 
        CASE WHEN json_valid(album.metadata_json) THEN json_extract(album.metadata_json, '$.releaseGroupLookup') END AS lookedUpFor
      FROM library_albums AS album
      JOIN library_artists AS artist ON artist.id = album.artist_id
-     WHERE album.mbid IS NULL AND album.release_group_mbid IS NULL AND artist.mbid IS NOT NULL
+     WHERE album.mbid IS NULL AND album.release_group_mbid IS NULL
        AND (NOT json_valid(album.metadata_json)
          OR json_extract(album.metadata_json, '$.releaseGroupSource') IS NOT 'manual')
      ORDER BY album.id`,
@@ -1744,7 +1744,7 @@ export function getUntaggedLibraryAlbums({ retry = false }: { retry?: boolean } 
   return albums.flatMap(({ lookedUpFor, ...album }) => {
     const files = albumSongs.all(album.id);
     const basis = createHash("sha1")
-      .update(JSON.stringify([album.artistMbid, album.title, files]))
+      .update(JSON.stringify([album.artistMbid ?? `name:${album.artistName}`, album.title, files]))
       .digest("hex");
     return files.length && (retry || lookedUpFor !== basis) ? [{ ...album, files, basis }] : [];
   });

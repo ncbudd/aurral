@@ -34,11 +34,23 @@ export const isSilenceTrack = (title: unknown) => /^\s*\[silence\]\s*$/iu.test(S
 export const isUnknownTitle = (title: unknown) => /^\s*\[unknown\]\s*$/iu.test(String(title ?? ""));
 
 const FEATURED_ARTISTS = /\s(?:feat\.?|ft\.?|featuring)\s[\s\S]+/iu;
+const PAREN_FEATURED = /\s*[([]\s*(?:feat\.?|ft\.?|featuring|with)\s+[^)\]]*[)\]]/giu;
+const COLLAB_SPLIT = /\s*[,;]\s*|\s+(?:&|\/|x|×|with)\s+|\s+(?:feat\.?|ft\.?|featuring)\s+/iu;
 
 export function withoutFeaturedArtists(value: string | null | undefined) {
   return String(value || "")
     .replace(FEATURED_ARTISTS, "")
     .trim();
+}
+
+// "Splitbreed, Joey Moe", "A & B", "A feat. B", "A x B", and "A with B" name
+// multiple performers; the leading performer is the primary artist.
+export function primaryArtistCredit(value: string | null | undefined) {
+  const trimmed = String(value || "").trim();
+  if (!trimmed) return "";
+  const cleaned = withoutFeaturedArtists(trimmed.replace(PAREN_FEATURED, "")).trim();
+  const [first] = cleaned.split(COLLAB_SPLIT);
+  return first?.trim() || cleaned || trimmed;
 }
 
 // The title that release names keep: "Album (Deluxe Edition)", "Album -
@@ -226,4 +238,110 @@ export function isDifferentSeriesInstallment(
     leftWords.replace(/\d+/g, "#") === rightWords.replace(/\d+/g, "#") &&
     leftNumbers.map(stripZeros).join(",") !== rightNumbers.map(stripZeros).join(",")
   );
+}
+
+// LOCAL PATCH (same-song requests): a trailing qualifier that only decorates
+// the title, such as "(Spider-Man: Into the Spider-Verse)", "(From ...)" or
+// "- From the Motion Picture ...", is not part of the song's name. One that
+// names a version ("(Live)", "(Remix)", "(Radio Edit)", "(Reprise)") is, and
+// so is one with a number ("(Part 2)").
+const VERSION_MARKER =
+  /\b(?:live|remix(?:ed)?|mix|acoustic|demo|instrumental|karaoke|cover|edit|version|reprise|interlude|intro|outro|skit|unplugged|session|extended|acapella|a cappella|orchestral|piano|stripped|dub|sped|slowed|rehearsal|take|mono|stereo|alternate|alt)\b/iu;
+const DECORATION_LEAD = /^(?:from|feat\.?|ft\.?|featuring|with|taken from|music from)\b/iu;
+
+const isDecoration = (inner: string) => {
+  const text = inner.trim();
+  if (!text) return true;
+  if (DECORATION_LEAD.test(text)) return !VERSION_MARKER.test(text.replace(DECORATION_LEAD, ""));
+  return !VERSION_MARKER.test(text) && !/\d/u.test(text);
+};
+
+export function withoutTitleDecoration(value: string | null | undefined) {
+  let title = String(value || "").trim();
+  for (let pass = 0; pass < 3; pass += 1) {
+    const bracketed = /^(.+?)\s*[([]([^()[\]]*)[)\]]\s*$/u.exec(title);
+    if (bracketed?.[1] && isDecoration(bracketed[2] ?? "")) {
+      title = bracketed[1].trim();
+      continue;
+    }
+    const dashed = /^(.+?)\s+[-–—‐]\s+(.+)$/u.exec(title);
+    if (
+      dashed?.[1] &&
+      dashed[2] &&
+      DECORATION_LEAD.test(dashed[2].trim()) &&
+      isDecoration(dashed[2])
+    ) {
+      title = dashed[1].trim();
+      continue;
+    }
+    break;
+  }
+  return title;
+}
+
+function songKey(value: string | null | undefined) {
+  return String(
+    withoutTitleDecoration(
+      withoutRemasterLabel(
+        withoutFeaturedArtists(String(value || "").replace(PAREN_FEATURED, "")),
+      ) ?? "",
+    ),
+  )
+    .normalize("NFKD")
+    .replace(/\p{M}+/gu, "")
+    .toLowerCase()
+    .replace(/&/g, " and ")
+    .replace(/[^\p{L}\p{N}]+/gu, " ")
+    .trim();
+}
+
+function editDistance(left: string, right: string, limit: number) {
+  if (Math.abs(left.length - right.length) > limit) return limit + 1;
+  let previous = Array.from({ length: right.length + 1 }, (_, index) => index);
+  for (let i = 1; i <= left.length; i += 1) {
+    const current = [i];
+    let best = i;
+    for (let j = 1; j <= right.length; j += 1) {
+      const cost = left[i - 1] === right[j - 1] ? 0 : 1;
+      current[j] = Math.min(previous[j]! + 1, current[j - 1]! + 1, previous[j - 1]! + cost);
+      best = Math.min(best, current[j]!);
+    }
+    if (best > limit) return limit + 1;
+    previous = current;
+  }
+  return previous[right.length]!;
+}
+
+// LOCAL PATCH (redownload loop): two editions spell one song differently,
+// such as "Business Stade of Mind" and "Business State Of Mind". Titles agree
+// when they are equal after normalising, or differ by one letter (two for long
+// titles) while naming the same numbers, so "Part 1" and "Part 2" stay apart.
+export function isSameSongTitle(left: string | null | undefined, right: string | null | undefined) {
+  const a = songKey(left);
+  const b = songKey(right);
+  if (!a || !b) return false;
+  if (a === b) return true;
+  const digits = (value: string) => value.match(/\d+/g)?.join(" ") ?? "";
+  if (digits(a) !== digits(b)) return false;
+  const shorter = Math.min(a.length, b.length);
+  if (shorter < 8) return false;
+  return editDistance(a, b, shorter >= 16 ? 2 : 1) <= (shorter >= 16 ? 2 : 1);
+}
+
+// LOCAL PATCH (automatic review): the rule that accepted a file waits here
+// until its job completes, so the job can say why it was accepted.
+const autoApprovals = new Map<string, { rule: string; at: number }>();
+const approvalKey = (artist: unknown, title: unknown) =>
+  `${songKey(String(artist ?? ""))}\u0000${songKey(String(title ?? ""))}`;
+
+export function noteAutoApproval(artist: unknown, title: unknown, rule: string) {
+  if (autoApprovals.size > 500) autoApprovals.clear();
+  autoApprovals.set(approvalKey(artist, title), { rule, at: Date.now() });
+}
+
+export function takeAutoApproval(artist: unknown, title: unknown) {
+  const key = approvalKey(artist, title);
+  const note = autoApprovals.get(key);
+  autoApprovals.delete(key);
+  return note && Date.now() - note.at < 30 * 60_000 ? note.rule : null;
 }
