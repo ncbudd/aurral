@@ -171,13 +171,19 @@ const loadPendingPlaylistImportHistory = (user: RequesterUser | null | undefined
 
 // A release attempt downloads for every track of its album, so a track it
 // holds is active while the attempt is.
-const isPipelineActiveForJob = (jobId: string) =>
-  isQueueActive(
-    downloadPipelineQueue,
-    (payload) =>
-      payload?.jobId === jobId ||
-      (Array.isArray(payload?.albumGroupJobIds) && payload.albumGroupJobIds.includes(jobId)),
-  );
+// LOCAL PATCH (requests stall): the download jobs the pipeline's waiting and
+// running steps hold, read once per sync instead of reading and parsing every
+// waiting step again for each download that looks stale.
+const pipelineHeldJobIds = () => {
+  const held = new Set<string>();
+  for (const { payload } of downloadPipelineQueue.list()) {
+    if (payload === null) continue;
+    if (typeof payload.jobId === "string") held.add(payload.jobId);
+    if (!Array.isArray(payload.albumGroupJobIds)) continue;
+    for (const id of payload.albumGroupJobIds) if (typeof id === "string") held.add(id);
+  }
+  return held;
+};
 
 const buildHistoryJobFromEntry = (entry: AurralHistoryEntry): HistoryJob => ({
   id: entry.metadata?.jobId || entry.id,
@@ -200,6 +206,7 @@ export const syncTrackDownloadHistory = async (
       (entry.status === "processing" || entry.status === "pending" || entry.status === "blocked"),
   );
 
+  let pipelineHeld: Set<string> | null = null;
   for (const entry of trackEntries) {
     const jobId = String(entry.metadata?.jobId || "").trim();
     const isBlocked = entry.status === "blocked";
@@ -249,10 +256,13 @@ export const syncTrackDownloadHistory = async (
       Number(entry.createdAt || 0),
     );
     if (!anchorTime || Date.now() - anchorTime < STALE_TRACK_JOB_MS) continue;
-    if (isPipelineActiveForJob(jobId)) continue;
+    pipelineHeld ??= pipelineHeldJobIds();
+    if (pipelineHeld.has(jobId)) continue;
 
     const message = "Download timed out";
     downloadTracker.setFailed(jobId, message);
+    // Failing a job may change the pipeline's steps, so read them again.
+    pipelineHeld = null;
     recordTrackJobFailed(job, message);
   }
 };

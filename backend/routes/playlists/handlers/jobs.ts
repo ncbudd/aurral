@@ -821,6 +821,25 @@ export default new Hono<AppEnv>()
       );
     }
   })
+  // Shelf calls this when someone presses play on a mix or playlist, so its songs that are still
+  // waiting download first ("auto-grab what I'm listening to").
+  .post("/jobs/prioritize/:playlistId", requirePlaylistAccess, async (c) => {
+    const playlistId = c.req.param("playlistId");
+    if (!canAccessPlaylistType(c.var.user, playlistId)) {
+      return c.json({ error: "Playlist not found" }, 404);
+    }
+    try {
+      const waiting = isDownloadOwnerProcess()
+        ? downloadTracker.prioritizePlaylist(playlistId)
+        : await requestDownloadOwner("prioritizePlaylist", [playlistId]);
+      return c.json({ playlistId, waiting }, 200);
+    } catch (error) {
+      return c.json(
+        { error: "Failed to prioritize playlist", message: asAppError(error)?.message },
+        500,
+      );
+    }
+  })
   .post("/jobs/:jobId/retry", requireAuth, async (c) => {
     const access = getControllableJob(c, c.var.user, c.req.param("jobId"));
     if (access.failure) return access.failure;

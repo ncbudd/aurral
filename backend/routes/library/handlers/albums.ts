@@ -16,12 +16,15 @@ import {
   recordAlbumSearchCompleted,
 } from "../../../services/aurralHistoryService.ts";
 
-type AlbumFailure = { error?: string; statusCode?: number };
+type AlbumFailure = { error?: string; statusCode?: number; retryAfterSeconds?: number };
 
 const sendFailure = <E extends AppEnv>(
   c: Context<E>,
   { error, statusCode, ...details }: AlbumFailure,
-) => c.json({ ...details, error }, isErrorStatus(statusCode) ? statusCode : 500);
+) => {
+  if (details.retryAfterSeconds) c.header("Retry-After", String(details.retryAfterSeconds));
+  return c.json({ ...details, error }, isErrorStatus(statusCode) ? statusCode : 500);
+};
 
 const id = v.union([v.string(), v.number()]);
 
@@ -67,9 +70,17 @@ const engineKey = (): string => {
 export default new Hono<AppEnv>()
   .basePath("/library")
   .post("/vibe", requireAuth, requireUserAccount, async (c) => {
-    const body = (await c.req.json().catch(() => ({}))) as { query?: unknown; size?: unknown; context?: unknown };
-    const query = String(body.query ?? "").trim().slice(0, 200);
-    const context = String(body.context ?? "").trim().slice(0, 200);
+    const body = (await c.req.json().catch(() => ({}))) as {
+      query?: unknown;
+      size?: unknown;
+      context?: unknown;
+    };
+    const query = String(body.query ?? "")
+      .trim()
+      .slice(0, 200);
+    const context = String(body.context ?? "")
+      .trim()
+      .slice(0, 200);
     if (!query) return c.json({ error: "query is required" }, 400);
     const size = Math.max(10, Math.min(100, Number(body.size) || 50));
     try {
@@ -77,12 +88,20 @@ export default new Hono<AppEnv>()
         method: "POST",
         // the key lets the engine use this listener's own taste (keyless /vibe callers get the house taste)
         headers: { "content-type": "application/json", "x-engine-key": engineKey() },
-        body: JSON.stringify({ query, size, user_id: Number(c.var.user.id), context: context || undefined }),
+        body: JSON.stringify({
+          query,
+          size,
+          user_id: Number(c.var.user.id),
+          context: context || undefined,
+        }),
         signal: AbortSignal.timeout(45000),
       });
       const data = (await r.json().catch(() => ({}))) as Record<string, unknown>;
       if (!r.ok) return c.json({ error: "Mix service failed", status: r.status }, 502);
-      return c.json({ query, count: data.count ?? 0, ids: data.ids ?? [], artists: data.artists ?? "" }, 200);
+      return c.json(
+        { query, count: data.count ?? 0, ids: data.ids ?? [], artists: data.artists ?? "" },
+        200,
+      );
     } catch {
       return c.json({ error: "Mix service unavailable" }, 503);
     }
@@ -90,11 +109,19 @@ export default new Hono<AppEnv>()
   // PATCH (Hearth 2026-12-02): POST /api/library/vibe/feedback {song, context, action: "hide"|"unhide"}: a thumbs-down
   // in a mix hides the song from that mix and similar mixes (stored by the mixer, per signed-in listener).
   .post("/vibe/feedback", requireAuth, requireUserAccount, async (c) => {
-    const body = (await c.req.json().catch(() => ({}))) as { song?: unknown; context?: unknown; action?: unknown };
-    const song = String(body.song ?? "").trim().slice(0, 200);
+    const body = (await c.req.json().catch(() => ({}))) as {
+      song?: unknown;
+      context?: unknown;
+      action?: unknown;
+    };
+    const song = String(body.song ?? "")
+      .trim()
+      .slice(0, 200);
     if (!song.startsWith("song:")) return c.json({ error: "song is required" }, 400);
     const action = body.action === "unhide" ? "unhide" : "hide";
-    const context = String(body.context ?? "").trim().slice(0, 200);
+    const context = String(body.context ?? "")
+      .trim()
+      .slice(0, 200);
     try {
       const r = await fetch(VIBE_URL.replace(/\/vibe$/, "/feedback"), {
         method: "POST",
@@ -109,19 +136,26 @@ export default new Hono<AppEnv>()
       return c.json({ error: "Mix service unavailable" }, 503);
     }
   })
-// Hearth mix engine routes for Aurral (2026-12-02). Paste into the mounted routes/library/handlers/albums.ts
-// chain (right after the /vibe/feedback route) until it moves to its own route file at the next Aurral recreate.
-// POST /api/library/mix/start    {context, n?, speaker?}                        -> engine POST /v1/start
-// POST /api/library/mix/next     {session_id?, context?, played_ids?, queue_ids?, n?} -> engine POST /v1/next
-// POST /api/library/mix/feedback {song, context, event}                         -> engine POST /v1/feedback
-// GET  /api/library/mix/why?song=&context=                                      -> engine GET /v1/why
-// The listener is always the signed-in Aurral user (c.var.user.id); a client-supplied user_id is ignored.
-// Every engine call carries the engine key (engineKey()); the engine trusts no caller by address.
+  // Hearth mix engine routes for Aurral (2026-12-02). Paste into the mounted routes/library/handlers/albums.ts
+  // chain (right after the /vibe/feedback route) until it moves to its own route file at the next Aurral recreate.
+  // POST /api/library/mix/start    {context, n?, speaker?}                        -> engine POST /v1/start
+  // POST /api/library/mix/next     {session_id?, context?, played_ids?, queue_ids?, n?} -> engine POST /v1/next
+  // POST /api/library/mix/feedback {song, context, event}                         -> engine POST /v1/feedback
+  // GET  /api/library/mix/why?song=&context=                                      -> engine GET /v1/why
+  // The listener is always the signed-in Aurral user (c.var.user.id); a client-supplied user_id is ignored.
+  // Every engine call carries the engine key (engineKey()); the engine trusts no caller by address.
   .post("/mix/:op{start|next|feedback}", requireAuth, requireUserAccount, async (c) => {
     const op = c.req.param("op");
     const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
-    const str = (v: unknown, max = 200) => (typeof v === "string" ? v.trim().slice(0, max) : undefined);
-    const ids = (v: unknown) => (Array.isArray(v) ? v.filter((x) => typeof x === "string").slice(0, 500).map((x) => (x as string).slice(0, 200)) : undefined);
+    const str = (v: unknown, max = 200) =>
+      typeof v === "string" ? v.trim().slice(0, max) : undefined;
+    const ids = (v: unknown) =>
+      Array.isArray(v)
+        ? v
+            .filter((x) => typeof x === "string")
+            .slice(0, 500)
+            .map((x) => (x as string).slice(0, 200))
+        : undefined;
     const ctx = body.context;
     const context =
       typeof ctx === "string"
@@ -135,7 +169,8 @@ export default new Hono<AppEnv>()
             }
           : undefined;
     const payload: Record<string, unknown> = { user_id: Number(c.var.user.id), context };
-    if (op === "start" || op === "next") payload.n = Math.max(1, Math.min(50, Number(body.n) || 25));
+    if (op === "start" || op === "next")
+      payload.n = Math.max(1, Math.min(50, Number(body.n) || 25));
     if (op === "start") payload.speaker = str(body.speaker, 100);
     if (op === "next") {
       payload.session_id = str(body.session_id, 64);
@@ -145,7 +180,8 @@ export default new Hono<AppEnv>()
     if (op === "feedback") {
       const song = str(body.song);
       const event = str(body.event, 20);
-      if (!song?.startsWith("song:") || !event) return c.json({ error: "song and event are required" }, 400);
+      if (!song?.startsWith("song:") || !event)
+        return c.json({ error: "song and event are required" }, 400);
       payload.song = song;
       payload.event = event;
     }

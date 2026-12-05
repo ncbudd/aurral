@@ -1,10 +1,30 @@
 import { audioMetadata } from "../download/fixtures.ts";
-import { test } from "vite-plus/test";
+import { test, beforeEach, afterEach, vi } from "vite-plus/test";
 import assert from "node:assert/strict";
 import { buildSourceCandidates } from "../../backend/services/trackMatching/sourceSearch.ts";
 import { buildSoulseekCandidates } from "../../backend/services/trackMatching/providers/soulseekProvider.ts";
 import { evaluateTrackCandidates } from "../../backend/services/trackMatching/decisionEngine.ts";
 import { validateDownloadedTrackFile } from "../../backend/services/trackMatching/postDownloadValidator.ts";
+import { dbOps } from "../../backend/db/helpers/index.ts";
+
+const baseGetSettings = dbOps.getSettings.bind(dbOps);
+let restoreReviewMode: (() => void) | null = null;
+
+beforeEach(() => {
+  const spy = vi.spyOn(dbOps, "getSettings").mockImplementation(() => {
+    const settings = baseGetSettings();
+    return {
+      ...settings,
+      playlistWorker: { ...settings.playlistWorker, reviewMode: "manual" },
+    };
+  });
+  restoreReviewMode = () => spy.mockRestore();
+});
+
+afterEach(() => {
+  restoreReviewMode?.();
+  restoreReviewMode = null;
+});
 
 test("source search can accept a matching track without a Python runtime", async () => {
   const result = await buildSourceCandidates({

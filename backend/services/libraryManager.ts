@@ -27,6 +27,8 @@ import { selectCanonicalFile } from "./canonicalFileSelector.ts";
 import { scheduleLibraryScan } from "./libraryScanWorker.ts";
 import {
   downloadTracker,
+  findActiveSameSongJob,
+  isTrackAttemptCapped,
   type DownloadJob,
   type JobCause,
 } from "./downloadJobs/downloadTracker.ts";
@@ -235,7 +237,12 @@ type MethodResult<Name extends keyof LibraryManager> = LibraryManager[Name] exte
 ) => infer Result
   ? WithAbsentKeys<Awaited<Result>>
   : never;
-type Failure = { error: string | undefined; statusCode?: number; code?: string | number | null };
+type Failure = {
+  error: string | undefined;
+  statusCode?: number;
+  code?: string | number | null;
+  retryAfterSeconds?: number;
+};
 type AlbumConflict = ReturnType<typeof albumConflict>;
 type AlbumAddResult = MethodResult<"_addAlbum">;
 type DefaultMonitoringArtist = ReturnType<LibraryManager["_defaultMonitoringArtists"]>[number];
@@ -801,7 +808,10 @@ export class LibraryManager {
     const mappedAlbum = mapLibraryAlbum(album, artist, library.tracks);
     const albumMbid = album.releaseGroupMbid || album.mbid || null;
     const albumTracks = library.tracks.filter((track) => album.trackIds.includes(track.id));
-    let albumJobs = findAlbumJobs(albumJobKeys(album));
+    const byCreatedAt = (left: DownloadJob, right: DownloadJob) =>
+      Number(left.createdAt) - Number(right.createdAt);
+    const findJobs = () => findAlbumJobs(albumJobKeys(album)).sort(byCreatedAt);
+    let albumJobs = findJobs();
     const requestGroupId =
       options.requestGroupId ||
       albumJobs.find((job) => job.requestGroupId)?.requestGroupId ||
@@ -844,63 +854,67 @@ export class LibraryManager {
         !isUnknownTitle(track.title) &&
         (!requestedTrackIds || requestedTrackIds.has(Number(track.id))),
     );
+    let needsAttentionTracks = 0;
     const sourceConfigured = isAnyDownloadSourceConfigured();
-    const jobIds = [];
-    const trackedJobIds = [];
+    const jobIds: string[] = [];
+    const trackedJobIds: string[] = [];
     let blockedTracks = 0;
     const canChangeJobs = () =>
       !options.monitoringToken ||
       this._canAcquireMonitoredAlbum(options.artistMbid, albumMbid, options.monitoringToken);
-    const applyJobChange = <Value>(change: () => Value, trackId: number) => {
+    // LOCAL PATCH (request stall): the active jobs of the album's artist, read
+    // once, for findActiveSameSongJob. Reading every job ever queued once per
+    // track kept a big album's request on the CPU for minutes.
+    let artistActiveJobs: DownloadJob[] | null = null;
+    const activeArtistJobs = () =>
+      (artistActiveJobs ??= downloadTracker.getActiveLibraryJobsByArtist(
+        artist?.name || album.albumArtist,
+      ));
+    // A change reads back the one job it made or changed, not all the
+    // album's jobs again.
+    const refreshJob = (jobId: unknown) => {
+      if (typeof jobId !== "string" || !jobId) return;
+      const fresh = downloadTracker.getJob(jobId);
+      const replaced = (jobs: DownloadJob[]) => {
+        const others = jobs.filter((job) => job.id !== jobId);
+        return fresh ? [...others, fresh].sort(byCreatedAt) : others;
+      };
+      albumJobs = replaced(albumJobs);
+      if (artistActiveJobs) artistActiveJobs = replaced(artistActiveJobs);
+    };
+    const applyJobChange = <Value>(change: () => Value, trackId: number, jobId?: string) => {
       const result = db
         .transaction(() => {
           if (!canChangeJobs()) return { skipped: true };
           return isMonitoredTrack(trackId) ? { value: change() } : { trackSkipped: true };
         })
         .immediate();
-      albumJobs = findAlbumJobs(albumJobKeys(album));
+      refreshJob(jobId ?? ("value" in result ? result.value : null));
       return result;
     };
 
-    for (const track of isUnreleased(album.releaseDate) ? [] : missingTracks) {
-      if (
-        options.monitoringToken &&
-        !this._canAcquireMonitoredAlbum(
-          options.artistMbid,
-          album.releaseGroupMbid || album.mbid,
-          options.monitoringToken,
-        )
-      ) {
-        return { status: "skipped" };
-      }
-      const relation = (track.albums || []).find((entry) => entry.albumId === album.id);
-      const matchingJobs = albumJobs.filter((job) => jobMatchesTrack(job, track));
-      const activeJob = matchingJobs.find(
-        (job) =>
-          job.status === "pending" ||
-          job.status === "downloading" ||
-          job.status === "cancel_requested",
-      );
-      if (activeJob) {
-        askForEdition(activeJob, { restarted: false });
-        trackedJobIds.push(activeJob.id);
-        continue;
-      }
-      if (options.skipCancelledTracks && matchingJobs.at(-1)?.status === "cancelled") continue;
+    // LOCAL PATCH (request stall): the files of the album's finished downloads
+    // are looked at first, so the tracks are then worked through in one
+    // transaction.
+    const finishedFiles = new Map<string, boolean>(
+      isUnreleased(album.releaseDate) || missingTracks.length === 0
+        ? []
+        : await Promise.all(
+            albumJobs
+              .filter((job) => job.status === "done" && job.finalPath)
+              .map(
+                async (job) =>
+                  [
+                    job.id,
+                    Boolean((await fsp.stat(job.finalPath!).catch(() => null))?.isFile()),
+                  ] as const,
+              ),
+          ),
+    );
 
-      const completedJob = matchingJobs.find((job) => job.status === "done");
-      if (completedJob) {
-        const stat = completedJob.finalPath
-          ? await fsp.stat(completedJob.finalPath).catch(() => null)
-          : null;
-        if (stat?.isFile()) {
-          trackedJobIds.push(completedJob.id);
-          scheduleLibraryScan({
-            includeReadOnly: false,
-            changedPaths: [completedJob.finalPath!],
-          });
-          continue;
-        }
+    const workThroughTracks = db.transaction((): { status: "skipped" } | null => {
+      albumJobs = findJobs();
+      for (const track of isUnreleased(album.releaseDate) ? [] : missingTracks) {
         if (
           options.monitoringToken &&
           !this._canAcquireMonitoredAlbum(
@@ -911,106 +925,196 @@ export class LibraryManager {
         ) {
           return { status: "skipped" };
         }
-        if (!sourceConfigured) {
+        const relation = (track.albums || []).find((entry) => entry.albumId === album.id);
+        const matchingJobs = albumJobs.filter((job) => jobMatchesTrack(job, track));
+        const activeJob = matchingJobs.find(
+          (job) =>
+            job.status === "pending" ||
+            job.status === "downloading" ||
+            job.status === "cancel_requested",
+        );
+        if (activeJob) {
+          askForEdition(activeJob, { restarted: false });
+          trackedJobIds.push(activeJob.id);
+          continue;
+        }
+        if (options.skipCancelledTracks && matchingJobs.at(-1)?.status === "cancelled") continue;
+        // LOCAL PATCH (redownload loop): a download held for review waits for a
+        // person. Nothing else searches for the song until it is approved or
+        // denied, whatever older failed or cancelled jobs it also has.
+        if (matchingJobs.some((job) => job.status === "blocked")) {
+          blockedTracks += 1;
+          continue;
+        }
+        if (
+          isTrackAttemptCapped({
+            artistName: artist?.name || album.albumArtist,
+            trackName: track.title,
+          })
+        ) {
+          needsAttentionTracks += 1;
+          continue;
+        }
+
+        const completedJob = matchingJobs.find((job) => job.status === "done");
+        if (completedJob) {
+          // A download that finished after its file was looked at keeps its
+          // file until a later request looks again.
+          const hasFile = completedJob.finalPath
+            ? (finishedFiles.get(completedJob.id) ?? true)
+            : false;
+          if (hasFile) {
+            trackedJobIds.push(completedJob.id);
+            scheduleLibraryScan({
+              includeReadOnly: false,
+              changedPaths: [completedJob.finalPath!],
+            });
+            continue;
+          }
           if (
-            applyJobChange(
-              () => downloadTracker.setFailed(completedJob.id, "Completed file is missing"),
-              track.id,
-            ).skipped
+            options.monitoringToken &&
+            !this._canAcquireMonitoredAlbum(
+              options.artistMbid,
+              album.releaseGroupMbid || album.mbid,
+              options.monitoringToken,
+            )
           ) {
             return { status: "skipped" };
           }
+          if (!sourceConfigured) {
+            if (
+              applyJobChange(
+                () => downloadTracker.setFailed(completedJob.id, "Completed file is missing"),
+                track.id,
+                completedJob.id,
+              ).skipped
+            ) {
+              return { status: "skipped" };
+            }
+            continue;
+          }
+          const retriedCompletedJob = applyJobChange(
+            () => {
+              askForEdition(completedJob);
+              return downloadTracker.setPending(completedJob.id, "Completed file is missing", {
+                asRetryCycle: true,
+                cause,
+              });
+            },
+            track.id,
+            completedJob.id,
+          );
+          if (retriedCompletedJob.skipped) return { status: "skipped" };
+          if (retriedCompletedJob.value) {
+            jobIds.push(completedJob.id);
+            trackedJobIds.push(completedJob.id);
+          }
           continue;
         }
-        const retriedCompletedJob = applyJobChange(() => {
-          askForEdition(completedJob);
-          return downloadTracker.setPending(completedJob.id, "Completed file is missing", {
-            asRetryCycle: true,
-            cause,
-          });
-        }, track.id);
-        if (retriedCompletedJob.skipped) return { status: "skipped" };
-        if (retriedCompletedJob.value) {
-          jobIds.push(completedJob.id);
-          trackedJobIds.push(completedJob.id);
-        }
-        continue;
-      }
 
-      if (!sourceConfigured) continue;
+        if (!sourceConfigured) continue;
 
-      const retryJob = matchingJobs.find(
-        (job) =>
-          job.status === "failed" || (!options.skipCancelledTracks && job.status === "cancelled"),
-      );
-      if (retryJob) {
-        const retriedJob = applyJobChange(() => {
-          restoreDownloadJobCancellations([retryJob.id]);
-          askForEdition(retryJob);
-          return downloadTracker.setPending(retryJob.id, "Retrying missing Aurral album track", {
-            asRetryCycle: true,
-            cause,
-          });
-        }, track.id);
-        if (retriedJob.skipped) return { status: "skipped" };
-        if (retriedJob.value) {
-          jobIds.push(retryJob.id);
-          trackedJobIds.push(retryJob.id);
-        }
-        continue;
-      }
-
-      if (matchingJobs.some((job) => job.status === "blocked")) {
-        blockedTracks += 1;
-        continue;
-      }
-
-      const queuedJob = applyJobChange(
-        () =>
-          downloadTracker.addJob(
-            {
-              artistName: credit.name,
-              trackName: track.title,
-              albumName: album.title,
-              artistMbid: credit.mbid,
-              albumMbid,
-              releaseMbid,
-              trackMbid: track.mbid || null,
-              releaseYear: album.releaseDate ? String(album.releaseDate).slice(0, 4) : null,
-              durationMs: track.metadata?.durationMs,
-              trackNumber: relation?.trackNumber || 0,
-              discNumber: relation?.discNumber || null,
-              albumTrackCount: albumTracks.length,
-              albumTrackTitles,
-              artistAliases: artistAliasesFor(track),
-              requestGroupId,
-              reason: "Aurral album request",
+        const retryJob = matchingJobs.find(
+          (job) =>
+            job.status === "failed" || (!options.skipCancelledTracks && job.status === "cancelled"),
+        );
+        if (retryJob) {
+          const retriedJob = applyJobChange(
+            () => {
+              restoreDownloadJobCancellations([retryJob.id]);
+              askForEdition(retryJob);
+              return downloadTracker.setPending(
+                retryJob.id,
+                "Retrying missing Aurral album track",
+                {
+                  asRetryCycle: true,
+                  cause,
+                },
+              );
             },
-            "library",
-            { requestKind, cause },
-          ),
-        track.id,
-      );
-      if (queuedJob.skipped) return { status: "skipped" };
-      const jobId = queuedJob.value;
-      if (jobId) {
-        jobIds.push(jobId);
-        trackedJobIds.push(jobId);
+            track.id,
+            retryJob.id,
+          );
+          if (retriedJob.skipped) return { status: "skipped" };
+          if (retriedJob.value) {
+            jobIds.push(retryJob.id);
+            trackedJobIds.push(retryJob.id);
+          }
+          continue;
+        }
+
+        if (matchingJobs.some((job) => job.status === "blocked")) {
+          blockedTracks += 1;
+          continue;
+        }
+
+        // LOCAL PATCH (same-song requests): a download already working on this
+        // song under a decorated title ("Sunflower (Spider-Man: ...)") or from a
+        // track request is this track's download; no second one starts.
+        const sameSong = findActiveSameSongJob(activeArtistJobs(), {
+          artistName: artist?.name || album.albumArtist,
+          trackName: track.title,
+          trackMbid: track.mbid,
+          albumMbid,
+          durationMs: track.metadata?.durationMs,
+        });
+        if (sameSong) {
+          trackedJobIds.push(sameSong.id);
+          if (sameSong.status === "blocked") blockedTracks += 1;
+          continue;
+        }
+
+        const queuedJob = applyJobChange(
+          () =>
+            downloadTracker.addJob(
+              {
+                artistName: credit.name,
+                trackName: track.title,
+                albumName: album.title,
+                artistMbid: credit.mbid,
+                albumMbid,
+                releaseMbid,
+                trackMbid: track.mbid || null,
+                releaseYear: album.releaseDate ? String(album.releaseDate).slice(0, 4) : null,
+                durationMs: track.metadata?.durationMs,
+                trackNumber: relation?.trackNumber || 0,
+                discNumber: relation?.discNumber || null,
+                albumTrackCount: albumTracks.length,
+                albumTrackTitles,
+                artistAliases: artistAliasesFor(track),
+                requestGroupId,
+                reason: "Aurral album request",
+              },
+              "library",
+              { requestKind, cause },
+            ),
+          track.id,
+        );
+        if (queuedJob.skipped) return { status: "skipped" };
+        const jobId = queuedJob.value;
+        if (jobId) {
+          jobIds.push(jobId);
+          trackedJobIds.push(jobId);
+        }
       }
-    }
+
+      for (const job of albumJobs) {
+        if (
+          job.startedByPlaylist &&
+          albumTracks.some(
+            (track) =>
+              (!requestedTrackIds || requestedTrackIds.has(Number(track.id))) &&
+              jobMatchesTrack(job, track),
+          )
+        )
+          downloadTracker.setStartedByPlaylist(job.id, null);
+      }
+      return null;
+    });
+    const skipped = workThroughTracks.immediate();
+    if (skipped) return skipped;
 
     const uniqueTrackedJobIds = [...new Set(trackedJobIds)];
-    for (const job of albumJobs) {
-      if (
-        job.startedByPlaylist &&
-        albumTracks.some(
-          (track) =>
-            (!requestedTrackIds || requestedTrackIds.has(Number(track.id))) &&
-            jobMatchesTrack(job, track),
-        )
-      )
-        downloadTracker.setStartedByPlaylist(job.id, null);
-    }
     const hasActiveJob = uniqueTrackedJobIds.some((jobId) => {
       const status = downloadTracker.getJob(jobId)?.status;
       return status === "pending" || status === "downloading";
@@ -1030,12 +1134,15 @@ export class LibraryManager {
       missingTrackCount: missingTracks.length,
       queuedTrackCount: jobIds.length,
       blockedTrackCount: blockedTracks,
+      needsAttentionTrackCount: needsAttentionTracks,
       albumStatus: this._summarizeAlbum(album, library.tracks),
       status: available
         ? "available"
         : uniqueTrackedJobIds.length > 0
           ? "queued"
-          : blockedTracks > 0 || (!sourceConfigured && missingTracks.length > 0)
+          : blockedTracks > 0 ||
+              needsAttentionTracks > 0 ||
+              (!sourceConfigured && missingTracks.length > 0)
             ? "blocked"
             : "inLibrary",
     };
@@ -2229,6 +2336,19 @@ export class LibraryManager {
       }))
       .filter((track) => track.trackMbid && track.title && !isSilenceTrack(track.title));
     if (tracks.length === 0) {
+      // No release with any tracks means the metadata is incomplete (MusicBrainz could not fill it, often
+      // because it is busy or down), not that the album is ambiguous: ask the caller to retry later.
+      const anyTrackList = (Array.isArray(metadata?.releases) ? metadata.releases : []).some(
+        (release) => Array.isArray(release?.tracks) && release.tracks.length > 0,
+      );
+      if (!anyTrackList) {
+        return finishExistingOr({
+          error: "Album track list is not available yet; try again shortly",
+          statusCode: 503,
+          code: "metadata_incomplete",
+          retryAfterSeconds: 300,
+        });
+      }
       return finishExistingOr({
         error: "Album metadata does not contain an unambiguous track list",
         statusCode: 422,

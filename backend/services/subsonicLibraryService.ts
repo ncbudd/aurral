@@ -32,6 +32,8 @@ import { fetchReleaseGroupCoverUrl } from "./releaseGroupCoverService.ts";
 import { getLibraryArtwork } from "./libraryArtwork.ts";
 import { buildImageProxyUrl, warmPublicImageUrl } from "./imageProxyService.ts";
 import { downloadTracker } from "./downloadJobs/downloadTracker.ts";
+import { findDeezerAlbumCover, normalizeTitle, searchDeezerTracks } from "./apiClients/deezer.ts";
+import { withoutFeaturedArtists } from "./trackMatching/titleText.ts";
 import type { DownloadJob } from "./downloadJobs/downloadTracker.ts";
 import type { StaticPlaylist, StaticPlaylistUpdates } from "./playlists/flowPlaylistConfig.ts";
 import type { PlaylistTrack, PlaylistTrackInput } from "./playlists/playlistTracks.ts";
@@ -878,7 +880,9 @@ function toPlaylistSong(
     albumArtists: [artist],
     artists: [artist],
     coverArt:
-      customCoverArt || (albumMbid ? idFor("album", `release-group:${albumMbid}`) : undefined),
+      // A playlist song with no album MBID (MusicBrainz could not match it) still gets a cover:
+      // its own id, which resolveArtworkUrl looks up on Deezer by artist and title.
+      customCoverArt || (albumMbid ? idFor("album", `release-group:${albumMbid}`) : id),
     contentType: audioContentType(format),
     created: isoDate(job.createdAt),
     // Stars on unmatched playlist songs stay keyed by the playlist song, not a library track.
@@ -2524,8 +2528,59 @@ export function resolveCustomArtwork(value: string, user: SubsonicUser) {
   return artwork && Number(artwork.updatedAt) === target.updatedAt ? artwork : null;
 }
 
-export async function resolveArtworkUrl(value: string) {
+const playlistSongArtworkMisses = new Map<string, number>();
+const PLAYLIST_SONG_ARTWORK_RETRY_MS = 60 * 60 * 1000;
+
+async function resolvePlaylistSongArtworkUrl(key: string) {
+  const jobId = key.slice(key.indexOf(":") + 1);
+  const job = jobId ? downloadTracker.getJob(jobId) : null;
+  if (!job) return null;
+  const albumMbid = String(job.albumMbid || "").trim();
+  if (albumMbid) return resolveArtworkUrl(idFor("album", `release-group:${albumMbid}`));
+  const cacheKey = `playlist-song:${job.id}`;
+  const cached = await cachedArtworkUrl(cacheKey);
+  if (cached) return cached;
+  const missedAt = playlistSongArtworkMisses.get(cacheKey);
+  if (missedAt && Date.now() - missedAt < PLAYLIST_SONG_ARTWORK_RETRY_MS) return null;
+  const artist = String(job.artistName || "").trim();
+  const title = String(job.trackName || "").trim();
+  let cover: string | null = null;
+  if (artist && title) {
+    cover = await findDeezerAlbumCover(artist, String(job.albumName || "").trim(), {
+      trackTitle: title,
+    }).catch(() => null);
+    // Mixes sometimes credit a featured artist ("Outside (feat. Ellie Goulding)" by Ellie Goulding).
+    // Search artist + title and take the first song with exactly that title, whoever the lead is.
+    if (!cover) {
+      const wanted = normalizeTitle(withoutFeaturedArtists(title));
+      if (wanted) {
+        const hits = await searchDeezerTracks(`${artist} ${withoutFeaturedArtists(title)}`, {
+          limit: 10,
+        }).catch(() => []);
+        const hit = hits.find(
+          (track) => normalizeTitle(withoutFeaturedArtists(track.title)) === wanted,
+        );
+        const album = hit?.album as
+          | { cover_xl?: string | null; cover_big?: string | null; cover_medium?: string | null }
+          | undefined;
+        cover = album?.cover_xl || album?.cover_big || album?.cover_medium || null;
+      }
+    }
+  }
+  const artwork = cover ? await warmPublicImageUrl(cover, LIBRARY_IMAGE_PROFILE) : null;
+  if (!artwork) {
+    playlistSongArtworkMisses.set(cacheKey, Date.now());
+    return null;
+  }
+  dbOps.setImage(cacheKey, artwork);
+  return artwork;
+}
+
+export async function resolveArtworkUrl(value: string): Promise<string | null> {
   const parsed = parseId(value);
+  if (parsed?.kind === "flow-song" || parsed?.kind === "shared-song") {
+    return resolvePlaylistSongArtworkUrl(parsed.key);
+  }
   if (parsed?.kind !== "album" || !parsed.key.startsWith("release-group:")) return null;
   const releaseGroupMbid = parsed.key.slice("release-group:".length);
   const cacheKey = `rg:${releaseGroupMbid}`;

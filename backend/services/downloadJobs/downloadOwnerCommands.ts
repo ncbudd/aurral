@@ -48,6 +48,15 @@ export const downloadOwnerCommands = {
   scheduleReuseLinkRepair: (...args: Parameters<Worker["scheduleReuseLinkRepair"]>) =>
     owner().scheduleReuseLinkRepair(...args),
   queueQualityUpgradeForJob: (jobId: string) => queueQualityUpgrade(downloadTracker.getJob(jobId)),
+  prioritizePlaylist(playlistId: string) {
+    const waiting = downloadTracker.prioritizePlaylist(playlistId);
+    if (waiting > 0) {
+      const worker = owner();
+      if (worker.running) worker.wake(0);
+      else void worker.start();
+    }
+    return waiting;
+  },
   clearPendingByPlaylist: (playlistType: string) =>
     downloadTracker.clearPendingByPlaylistType(playlistType),
   enqueueManualMissingSelection: (
