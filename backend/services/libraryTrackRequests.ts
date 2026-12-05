@@ -2,6 +2,7 @@ import { db } from "../config/db-sqlite.ts";
 import { recordTrackJobQueued } from "./aurralHistoryService.ts";
 import { clearTrackMonitoringExclusion } from "./monitoringStore.ts";
 import {
+  clearTrackAttempts,
   downloadTracker,
   findActiveSameSongJob,
   type DownloadTrackInput,
@@ -148,6 +149,8 @@ export async function requestLibraryTrack(
   } = {},
 ) {
   if (!automatic) {
+    // a person asking again starts the song's attempt count over
+    clearTrackAttempts({ artistName: track.artistName, trackName: track.trackName });
     keepInLibrary(track);
     clearTrackMonitoringExclusion({
       mbid: track.trackMbid,
@@ -173,6 +176,10 @@ export async function requestLibraryTrack(
         downloadTracker.setPending(albumJob.id, null, {
           cause: { kind: "request", playlistId: null },
         });
+      }
+      // the asked-for song keeps its place ahead of other albums' backlog
+      if (downloadTracker.getJob(albumJob.id)?.status === "pending") {
+        downloadTracker.queueFirst([albumJob.id]);
       }
       return { queued: true, jobId: albumJob.id, alreadyQueued: true, wholeAlbum: true };
     }

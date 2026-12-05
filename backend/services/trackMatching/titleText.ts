@@ -249,11 +249,15 @@ const VERSION_MARKER =
   /\b(?:live|remix(?:ed)?|mix|acoustic|demo|instrumental|karaoke|cover|edit|version|reprise|interlude|intro|outro|skit|unplugged|session|extended|acapella|a cappella|orchestral|piano|stripped|dub|sped|slowed|rehearsal|take|mono|stereo|alternate|alt)\b/iu;
 const DECORATION_LEAD = /^(?:from|feat\.?|ft\.?|featuring|with|taken from|music from)\b/iu;
 
+// A part, volume or movement names a different song even when spelled out
+// or in roman numerals: "(Part II)" is not "(Part I)".
+const PART_MARKER = /\b(?:part|pt|vol|volume|movement|mvt|act|chapter)\b|^[ivxlc]+$/iu;
+
 const isDecoration = (inner: string) => {
   const text = inner.trim();
   if (!text) return true;
   if (DECORATION_LEAD.test(text)) return !VERSION_MARKER.test(text.replace(DECORATION_LEAD, ""));
-  return !VERSION_MARKER.test(text) && !/\d/u.test(text);
+  return !VERSION_MARKER.test(text) && !PART_MARKER.test(text) && !/\d/u.test(text);
 };
 
 export function withoutTitleDecoration(value: string | null | undefined) {
@@ -312,6 +316,14 @@ function editDistance(left: string, right: string, limit: number) {
   return previous[right.length]!;
 }
 
+// The numbers a title names, written as digits, roman numerals or words:
+// "part ii" and "part i" differ by one letter but are different songs.
+const numbering = (key: string) =>
+  [
+    ...(key.match(/\d+/g) ?? []),
+    ...key.split(" ").filter((word) => /^[ivxlc]{1,4}$/u.test(word) || NUMBER_WORDS.includes(word)),
+  ].join(" ");
+
 // LOCAL PATCH (redownload loop): two editions spell one song differently,
 // such as "Business Stade of Mind" and "Business State Of Mind". Titles agree
 // when they are equal after normalising, or differ by one letter (two for long
@@ -321,8 +333,7 @@ export function isSameSongTitle(left: string | null | undefined, right: string |
   const b = songKey(right);
   if (!a || !b) return false;
   if (a === b) return true;
-  const digits = (value: string) => value.match(/\d+/g)?.join(" ") ?? "";
-  if (digits(a) !== digits(b)) return false;
+  if (numbering(a) !== numbering(b)) return false;
   const shorter = Math.min(a.length, b.length);
   if (shorter < 8) return false;
   return editDistance(a, b, shorter >= 16 ? 2 : 1) <= (shorter >= 16 ? 2 : 1);
