@@ -1,0 +1,175 @@
+# Builds ghcr.io/ncbudd/aurral:<upstream tag> = an upstream Aurral release + the commits on branch `stack`.
+#
+# `stack` holds only our commits on top of an upstream release: open upstream PRs, local fixes, and fork-only
+# Hearth routes (see README).
+# When upstream publishes a new release, this job replays those commits onto it, runs the type check and unit tests,
+# builds and smoke-tests the image, pushes it and moves `stack` onto the new release. If a commit no longer applies, or the tests
+# fail, the run fails and nothing is published, so the running image stays as it is.
+# A commit that upstream merged as-is drops out by itself (it becomes empty); one merged with changes
+# shows up as a conflict, and is then removed from `stack` by hand.
+name: Build fork image
+
+on:
+  schedule:
+    - cron: "47 7 * * *"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Upstream tag to build (default: latest release)"
+        required: false
+      force:
+        description: "Rebuild even if the image already exists"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+  packages: write
+
+concurrency:
+  group: build-fork-image
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      IMAGE: ghcr.io/ncbudd/aurral
+    steps:
+      - name: Check out the fork
+        uses: actions/checkout@v4
+        with:
+          ref: stack
+          fetch-depth: 0
+
+      - name: Pick the upstream release
+        id: tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          tag="${INPUT_TAG:-}"
+          if [ -z "$tag" ]; then
+            tag=$(gh api repos/lklynet/aurral/releases/latest --jq .tag_name)
+          fi
+          if ! [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::unexpected upstream tag '$tag'"; exit 1
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+
+      - name: Skip if this release is already built
+        id: exists
+        env:
+          TAG: ${{ steps.tag.outputs.tag }}
+          FORCE: ${{ inputs.force }}
+        run: |
+          if [ "$FORCE" != "true" ] && docker manifest inspect "$IMAGE:$TAG" >/dev/null 2>&1; then
+            echo "$IMAGE:$TAG already exists"; echo "skip=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Replay our commits onto the release
+        if: steps.exists.outputs.skip != 'true'
+        env:
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          set -euo pipefail
+          git config user.name "Ncbudd"
+          git config user.email "Ncbudd@users.noreply.github.com"
+          git remote add upstream https://github.com/lklynet/aurral.git
+          git fetch --quiet --no-tags upstream main "refs/tags/$TAG:refs/tags/$TAG"
+          ours=$(git rev-list --reverse --no-merges HEAD ^upstream/main)
+          echo "Our commits:"; for c in $ours; do git log -1 --format='  %h %s' "$c"; done
+          [ -n "$ours" ] || { echo "::warning::no fork commits left; use the official image"; }
+          git checkout --quiet -B build "refs/tags/$TAG"
+          for c in $ours; do
+            if ! git cherry-pick --empty=drop "$c" >/dev/null 2>&1; then
+              echo "::error::$(git log -1 --format='%h %s' "$c") does not apply on $TAG. Fix or drop it on branch stack."
+              git status --short; git cherry-pick --abort || true
+              exit 1
+            fi
+          done
+          git log --oneline "refs/tags/$TAG..HEAD"
+
+      - name: Install ffmpeg
+        if: steps.exists.outputs.skip != 'true'
+        uses: ./.github/actions/install-ffmpeg
+
+      - name: Set up vite-plus
+        if: steps.exists.outputs.skip != 'true'
+        uses: voidzero-dev/setup-vp@cab1ab9eaff52d4857875f4f2c016e36af8f2c76 # v1.22.0
+        with:
+          node-version-file: .nvmrc
+
+      - name: Type check, unit and integration tests
+        if: steps.exists.outputs.skip != 'true'
+        run: |
+          vp install --frozen-lockfile
+          vp run typecheck
+          vp run test
+          vp run test:integration
+
+      - name: Set up Buildx
+        if: steps.exists.outputs.skip != 'true'
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build the image
+        if: steps.exists.outputs.skip != 'true'
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          load: true
+          platforms: linux/amd64
+          build-args: |
+            APP_VERSION=${{ steps.tag.outputs.tag }}
+            GITHUB_REPO=lklynet/aurral
+          tags: aurral-fork:candidate
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Smoke-test the image
+        if: steps.exists.outputs.skip != 'true'
+        run: |
+          container="aurral-smoke-${GITHUB_RUN_ID}"
+          trap 'docker logs "$container" | tail -50; docker rm -f "$container" >/dev/null' EXIT
+          docker run --detach --name "$container" --env PUID=99 --env PGID=100 aurral-fork:candidate
+          for _ in $(seq 1 45); do
+            if docker exec "$container" node -e               'fetch("http://127.0.0.1:3001/api/health").then(async (r) => { const h = await r.json(); process.exit(r.ok && h.status === "ok" ? 0 : 1); }, () => process.exit(1))'; then
+              echo "health ok"; exit 0
+            fi
+            sleep 2
+          done
+          echo "::error::the image never reported healthy"; exit 1
+
+      - name: Build and push the image
+        if: steps.exists.outputs.skip != 'true'
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          platforms: linux/amd64
+          build-args: |
+            APP_VERSION=${{ steps.tag.outputs.tag }}
+            GITHUB_REPO=lklynet/aurral
+          cache-from: type=gha
+          tags: |
+            ${{ env.IMAGE }}:${{ steps.tag.outputs.tag }}
+            ${{ env.IMAGE }}:stack
+          labels: |
+            org.opencontainers.image.source=https://github.com/ncbudd/aurral
+            org.opencontainers.image.version=${{ steps.tag.outputs.tag }}
+            org.opencontainers.image.description=Aurral ${{ steps.tag.outputs.tag }} plus the commits on branch stack
+
+      - name: Move stack onto the release
+        if: steps.exists.outputs.skip != 'true'
+        run: git push --force-with-lease=stack origin build:stack
