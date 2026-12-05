@@ -2,7 +2,9 @@ import { db } from "../config/db-sqlite.ts";
 
 /**
  * Indexers ban accounts that download the same NZB over and over, so:
- * - concurrent jobs wanting the same NZB URL share the in-flight fetch;
+ * - concurrent jobs wanting the same NZB URL share the in-flight fetch, and a
+ *   fetched NZB is reused for NZB_REUSE_MS, so a re-request, a retry or an
+ *   upgrade of the same release soon after does not fetch it again;
  * - a release whose download failed, or finished without any audio, is not
  *   downloaded again for a week, by any job.
  */
@@ -37,13 +39,34 @@ export function nzbCacheKey(downloadUrl: string, guid?: string | null) {
   }
 }
 
-const inFlight = new Map<string, Promise<Buffer>>();
+export const NZB_REUSE_MS = 6 * 60 * 60 * 1000;
+const NZB_REUSE_MAX = 200;
 
-/** Dedupe concurrent in-flight NZB fetches for the same URL or GUID. */
+const inFlight = new Map<string, Promise<Buffer>>();
+const fetched = new Map<string, { nzb: Buffer; at: number }>();
+
+/**
+ * One indexer fetch per NZB: concurrent callers share the running fetch, and
+ * later callers get the same bytes until NZB_REUSE_MS has passed. A failed
+ * fetch is not kept, so the next caller tries again.
+ */
 export async function fetchNzbOnce(key: string, fetch: () => Promise<Buffer>): Promise<Buffer> {
+  const kept = fetched.get(key);
+  if (kept && Date.now() - kept.at < NZB_REUSE_MS) return kept.nzb;
+  if (kept) fetched.delete(key);
   const running = inFlight.get(key);
   if (running) return running;
-  const work = fetch().finally(() => inFlight.delete(key));
+  const work = fetch()
+    .then((nzb) => {
+      fetched.set(key, { nzb, at: Date.now() });
+      while (fetched.size > NZB_REUSE_MAX) {
+        const oldest = fetched.keys().next().value;
+        if (oldest === undefined) break;
+        fetched.delete(oldest);
+      }
+      return nzb;
+    })
+    .finally(() => inFlight.delete(key));
   inFlight.set(key, work);
   return work;
 }
@@ -84,4 +107,5 @@ export function forgetIndexerGrabs() {
   ensureTables();
   db.exec("DELETE FROM usenet_release_sends;");
   inFlight.clear();
+  fetched.clear();
 }
