@@ -674,7 +674,11 @@ export async function radioPicks({
   );
   const similar = direct.scores;
   for (const artistId of seedArtistIds) similar.delete(artistId);
-  const bridged = await bridgedArtistScores(direct.similar, similar, similarSeeds, similarArtists);
+  // Second-degree artists only widen a radio that fills up; a strict list
+  // (getSimilarSongs) keeps to direct matches and makes no extra lookups.
+  const bridged = fill
+    ? await bridgedArtistScores(direct.similar, similar, similarSeeds, similarArtists)
+    : new Map<number, number>();
   for (const artistId of seedArtistIds) bridged.delete(artistId);
   for (const [artistId, score] of [...similar, ...bridged]) {
     scores.set(artistId, Math.max(scores.get(artistId) ?? 0, score));

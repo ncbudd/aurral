@@ -451,18 +451,18 @@
   },
   "subsonic playlists": {
     "queries": {
-      "cold": 49,
-      "warm": 49
+      "cold": 56,
+      "warm": 41
     },
-    "bytes": 417280,
+    "bytes": 417278,
     "scans": []
   },
   "subsonic edit playlist": {
     "queries": {
-      "cold": 64,
-      "warm": 66
+      "cold": 72,
+      "warm": 74
     },
-    "bytes": 22607,
+    "bytes": 22606,
     "scans": []
   },
   "album match": {
@@ -513,10 +513,16 @@
   },
   "subsonic getSimilarSongs": {
     "queries": {
-      "cold": 27,
-      "warm": 27
+      "cold": 30,
+      "warm": 28
     },
-    "bytes": 43923,
-    "scans": []
+    "bytes": 44000,
+    "scans": [],
+    "calls": {
+      "metadata": {
+        "cold": 1,
+        "warm": 0
+      }
+    }
   }
 }
