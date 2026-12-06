@@ -28,6 +28,7 @@ import {
   iterateLibraryArtistProjection,
 } from "../libraryQueryService.ts";
 import { getRecentListeningArtists } from "./flowTemplates.ts";
+import { isBlockedByList, loadFlowBlocklist } from "./contentBlocklist.ts";
 import BoundedMap from "../boundedMap.ts";
 import type { NormalizedTrack } from "../providers/metadataMappers.ts";
 import type { getRecentMissingReleases } from "../discovery/recentReleases.ts";
@@ -726,8 +727,11 @@ export class FlowTrackSource {
 
   _selectFromCandidates(candidates: FlowTrackEntry[], count: number, usedArtistKeys: Set<string>) {
     const picked = [];
+    // fork: operator blocklist (AURRAL_FLOW_BLOCKLIST), off when unset
+    const blocklist = loadFlowBlocklist();
     for (const candidate of candidates) {
       if (picked.length >= count) break;
+      if (isBlockedByList(candidate, blocklist)) continue;
       const artistKeys = artistMatchKeys(candidate);
       if (artistKeys.length === 0 || matchesArtistKeys(candidate, usedArtistKeys)) continue;
       artistKeys.forEach((key) => usedArtistKeys.add(key));
