@@ -4,6 +4,7 @@ import { mkdtempSync, rmSync, writeFileSync, utimesSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
+  foldBlocklistName,
   isBlockedByList,
   loadFlowBlocklist,
   normalizeBlocklistName,
@@ -130,4 +131,82 @@ test("flow plans skip listed artists and albums and fill the slot with the next 
     plan.primaryTracks.map((track) => `${track.artistName}/${track.albumName}`),
     ["Pop Star/Christmas", "Country Singer/Road Songs", "Indie Act/Debut"],
   );
+});
+
+test("collaborations: a listed artist credited with others is blocked", () => {
+  const list = parseBlocklist("artist\tworship band\nartist\tchoir united\n");
+  for (const credit of [
+    "Worship Band & Pop Star",
+    "Pop Star feat. Worship Band",
+    "Pop Star ft Worship Band",
+    "Pop Star, Worship Band",
+    "Pop Star featuring Worship Band",
+    "Pop Star with Choir United",
+    "Pop Star x Worship Band",
+    "Pop Star / Worship Band",
+  ]) {
+    assert.equal(isBlockedByList({ artistName: credit, trackName: "Song" }, list), true, credit);
+  }
+  assert.equal(
+    isBlockedByList({ artistName: "Pop Star & Friends", trackName: "Song" }, list),
+    false,
+  );
+});
+
+test("track rules block one song; allow lines keep one song even under an artist rule", () => {
+  const list = parseBlocklist(
+    [
+      "artist\tworship band",
+      "track\tpop star\tave maria",
+      "allow\tworship band\tsleigh ride",
+      "allow\tpop star & worship band\tjingle bells",
+    ].join("\n"),
+  );
+  assert.equal(isBlockedByList({ artistName: "Pop Star", trackName: "Ave Maria" }, list), true);
+  assert.equal(
+    isBlockedByList({ artistName: "Pop Star", trackName: "Ave Maria (Live)" }, list),
+    true,
+  );
+  assert.equal(isBlockedByList({ artistName: "Pop Star", trackName: "Other Song" }, list), false);
+  assert.equal(
+    isBlockedByList({ artistName: "Worship Band", trackName: "Sleigh Ride" }, list),
+    false,
+  );
+  assert.equal(
+    isBlockedByList({ artistName: "Worship Band", trackName: "Sleigh Ride - 2007 Remaster" }, list),
+    false,
+  );
+  assert.equal(isBlockedByList({ artistName: "Worship Band", trackName: "Hymn" }, list), true);
+  assert.equal(
+    isBlockedByList({ artistName: "Pop Star & Worship Band", trackName: "Jingle Bells" }, list),
+    false,
+  );
+});
+
+test("accented names match whether the list has them folded, spaced or as written", () => {
+  const list = parseBlocklist(
+    ["artist\tbjork", "artist\tsigur r s", "album\tchoir\tm ssa"].join("\n"),
+  );
+  assert.equal(foldBlocklistName("Björk"), "bjork");
+  assert.equal(isBlockedByList({ artistName: "Björk" }, list), true);
+  assert.equal(isBlockedByList({ artistName: "Sigur Rós" }, list), true);
+  assert.equal(isBlockedByList({ artistName: "Choir", albumName: "Mässa" }, list), true);
+  const written = parseBlocklist("artist\tsigur rós\n");
+  assert.equal(isBlockedByList({ artistName: "Sigur Ros" }, written), true);
+  assert.equal(isBlockedByList({ artistName: "Sigur Rós" }, written), true);
+});
+
+test("real flow entries carry the fields the blocklist reads (aliases, title)", () => {
+  const list = parseBlocklist("artist\tworship band\ntrack\tpop star\tave maria\n");
+  const source = new FlowTrackSource();
+  const aliased = source._buildTrackEntry({
+    artistName: "WB",
+    trackName: "Song",
+    artistAliases: ["Worship Band"],
+  });
+  assert.ok(aliased);
+  assert.equal(isBlockedByList(aliased, list), true);
+  const titled = source._buildTrackEntry({ artistName: "Pop Star", trackName: "Ave Maria" });
+  assert.ok(titled);
+  assert.equal(isBlockedByList(titled, list), true);
 });
