@@ -1,53 +1,73 @@
-import { getLibraryRevision } from "../../config/db-sqlite.ts";
-import { toPublicLibraryPage } from "../publicLibrary.ts";
-import { MAX_PAGE_SIZE } from "./core.ts";
-import { getLibraryPage, LIBRARY_VIEW } from "../libraryQueryService.ts";
+import { db, getLibraryRevision } from "../../config/db-sqlite.ts";
+import { albumMediaCondition, LIBRARY_VIEW, type LibraryAvailability } from "./core.ts";
+import { pageMediaExists } from "./pageSql.ts";
 
-// Fork-only: every library album with its song counts, in one response. The same albums and counts
-// a kind=albums page shows, read in one synchronous pass, so albums added while a caller pages
-// through the library can't shift a page and drop out of its list.
+// Fork-only: every library album with its song counts, in one response: the albums and counts a
+// kind=albums page shows, read with two queries, so albums added while a caller pages through the
+// library can't shift a page and drop out of its list.
 // Each entry: [albumArtist, title, releaseGroupMbid, mbid, trackCount, availableTrackCount].
 export type LibraryAlbumKey = [string, string, string | null, string | null, number, number];
 export type LibraryAlbumKeys = { revision: number; albums: LibraryAlbumKey[] };
 
-const MAX_PAGES = 5_000;
+type AlbumRow = {
+  id: number;
+  album_artist: string | null;
+  title: string | null;
+  release_group_mbid: string | null;
+  mbid: string | null;
+};
+type CountRow = { album_id: number; track_count: number; available_track_count: number };
+
 let cached: LibraryAlbumKeys | null = null;
 
-const text = (value: unknown) => (typeof value === "string" ? value : "");
-const id = (value: unknown) => (typeof value === "string" && value.trim() ? value.trim() : null);
-const count = (value: unknown) =>
-  typeof value === "number" && Number.isSafeInteger(value) && value > 0 ? value : 0;
+const id = (value: string | null) => (value && value.trim() ? value.trim() : null);
 
-export function getLibraryAlbumKeys(): LibraryAlbumKeys {
+export function getLibraryAlbumKeys(
+  availableOnly: LibraryAvailability = LIBRARY_VIEW,
+): LibraryAlbumKeys {
   const revision = getLibraryRevision();
-  if (cached?.revision === revision) return cached;
-  const albums: LibraryAlbumKey[] = [];
-  for (let page = 1; page <= MAX_PAGES; page += 1) {
-    const result = toPublicLibraryPage(
-      getLibraryPage({
-        kind: "albums",
-        page,
-        pageSize: MAX_PAGE_SIZE,
-        sort: "album",
-        availableOnly: LIBRARY_VIEW,
-        includeGenres: false,
-      }),
-    );
-    if (result.kind !== "albums") break;
-    for (const album of result.items) {
-      albums.push([
-        text(album.albumArtist),
-        text(album.title),
-        id(album.releaseGroupMbid),
+  if (cached?.revision === revision && availableOnly === LIBRARY_VIEW) return cached;
+  const media = pageMediaExists("albums", null, availableOnly);
+  const albums = db
+    .prepare<unknown[], AlbumRow>(
+      `SELECT album.id, album.album_artist, album.title, album.release_group_mbid, album.mbid
+       FROM library_albums AS album
+       JOIN library_artists AS artist ON artist.id = album.artist_id
+       WHERE ${media.sql}`,
+    )
+    .all(...media.parameters);
+  // the same counts getAlbumStats gives a page, for every album at once
+  const counts = new Map(
+    db
+      .prepare<[], CountRow>(
+        `SELECT
+           album_track.album_id AS album_id,
+           COUNT(DISTINCT album_track.track_id) AS track_count,
+           COUNT(DISTINCT CASE WHEN media.available = 1 THEN album_track.track_id END) AS available_track_count
+         FROM library_album_tracks AS album_track
+         LEFT JOIN library_media_files AS media
+           ON media.track_id = album_track.track_id AND ${albumMediaCondition("media", "album_track")}
+         GROUP BY album_track.album_id`,
+      )
+      .all()
+      .map((row) => [row.album_id, row]),
+  );
+  const result: LibraryAlbumKeys = {
+    revision,
+    albums: albums.map((album) => {
+      const count = counts.get(album.id);
+      return [
+        album.album_artist ?? "",
+        album.title ?? "",
+        id(album.release_group_mbid),
         id(album.mbid),
-        count(album.trackCount),
-        count(album.availableTrackCount),
-      ]);
-    }
-    if (!result.hasMore) break;
-  }
-  cached = { revision, albums };
-  return cached;
+        Number(count?.track_count ?? 0),
+        Number(count?.available_track_count ?? 0),
+      ];
+    }),
+  };
+  if (availableOnly === LIBRARY_VIEW) cached = result;
+  return result;
 }
 
 export function resetLibraryAlbumKeysCache() {
