@@ -30,6 +30,7 @@ import {
 } from "../../../services/libraryScanWorker.ts";
 import { asAppError } from "../../../../lib/errors.ts";
 import { getLibraryTrackKeys } from "../../../services/libraryQuery/trackKeys.ts";
+import { getLibraryAlbumKeys } from "../../../services/libraryQuery/albumKeys.ts";
 import { LIBRARY_STATUSES } from "../../../../lib/libraryStatus.ts";
 import { getLibraryArtistPlays } from "../../../services/artistListening.ts";
 import {
@@ -236,6 +237,20 @@ export default new Hono<AppEnv>()
   })
   .get("/home", ...libraryHome)
   .get("/", ...libraryPage)
+  // fork-only: every library album with its song counts in one response; ETag = library revision
+  .get("/album-keys", requireAuth, (c) => {
+    try {
+      const keys = getLibraryAlbumKeys();
+      const etag = `"ak-${keys.revision}"`;
+      c.header("ETag", etag);
+      c.header("Cache-Control", "private, no-cache");
+      if (c.req.header("If-None-Match") === etag) return c.body(null, 304);
+      return c.json(keys, 200);
+    } catch (error) {
+      const failure = asAppError(error);
+      return c.json({ error: "Failed to read library album keys", message: failure?.message }, 500);
+    }
+  })
   // fork-only: every library song as (artist, title) in one response; ETag = library revision
   .get("/track-keys", requireAuth, validate("query", trackKeysQuery), (c) => {
     const query = c.req.valid("query");
