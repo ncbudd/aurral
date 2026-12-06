@@ -139,6 +139,38 @@ test("album-keys lists every album with its song counts, and answers 304 while u
   assert.ok(etag);
   const again = await app.request("/library/album-keys", { headers: { "If-None-Match": etag } });
   assert.equal(again.status, 304);
+  // the same albums and counts as paging kind=albums
+  const paged: [string, string, string | null, string | null, number, number][] = [];
+  for (let page = 1; page < 50; page += 1) {
+    const response = await app.request(
+      `/library?kind=albums&sort=album&compact=true&page=${page}&pageSize=2`,
+    );
+    const json = (await response.json()) as {
+      hasMore: boolean;
+      albums: {
+        albumArtist: string | null;
+        title: string;
+        releaseGroupMbid: string | null;
+        mbid: string | null;
+        trackCount: number;
+        availableTrackCount: number;
+      }[];
+    };
+    for (const album of json.albums) {
+      paged.push([
+        album.albumArtist ?? "",
+        album.title,
+        album.releaseGroupMbid,
+        album.mbid,
+        album.trackCount,
+        album.availableTrackCount,
+      ]);
+    }
+    if (!json.hasMore) break;
+  }
+  const byTitle = (rows: unknown[][]) =>
+    [...rows].sort((x, y) => String(x[1]).localeCompare(String(y[1])));
+  assert.deepEqual(byTitle(body.albums), byTitle(paged));
   const unsigned = await signedInAs(undefined).route("/", api).request("/library/album-keys");
   assert.equal(unsigned.status, 401);
 });
