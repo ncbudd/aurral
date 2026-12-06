@@ -15,6 +15,7 @@ const [isolatedState, { db }, libraryStore, { api }, trackKeys] = await setupIso
   () => import("../../backend/routes/api.ts"),
   () => import("../../backend/services/libraryQuery/trackKeys.ts"),
 );
+const albumKeys = await import("../../backend/services/libraryQuery/albumKeys.ts");
 const {
   linkLibraryAlbumTrack,
   upsertLibraryAlbum,
@@ -106,4 +107,38 @@ test("track-keys answers 304 while the library revision is unchanged", async () 
 test("track-keys needs a signed-in caller", async () => {
   const response = await signedInAs(undefined).route("/", api).request("/library/track-keys");
   assert.equal(response.status, 401);
+});
+
+test("album-keys lists every album with its song counts, and answers 304 while unchanged", async () => {
+  albumKeys.resetLibraryAlbumKeysCache();
+  const artist = upsertLibraryArtist({ identityKey: "a3", name: "Khruangbin" });
+  const album = upsertLibraryAlbum({
+    identityKey: "al4",
+    artistId: artist.id,
+    title: "Mordechai",
+    albumArtist: "Khruangbin",
+    releaseGroupMbid: "11111111-2222-3333-4444-555555555555",
+  });
+  addSong(artist.id, album.id, "Time (You and I)", "Khruangbin", true);
+  addSong(artist.id, album.id, "So We Won't Forget", "Khruangbin", false);
+  const first = await app.request("/library/album-keys");
+  assert.equal(first.status, 200);
+  const body = (await first.json()) as {
+    albums: [string, string, string | null, string | null, number, number][];
+  };
+  const row = body.albums.find((entry) => entry[1] === "Mordechai");
+  assert.deepEqual(row, [
+    "Khruangbin",
+    "Mordechai",
+    "11111111-2222-3333-4444-555555555555",
+    null,
+    2,
+    1,
+  ]);
+  const etag = first.headers.get("ETag");
+  assert.ok(etag);
+  const again = await app.request("/library/album-keys", { headers: { "If-None-Match": etag } });
+  assert.equal(again.status, 304);
+  const unsigned = await signedInAs(undefined).route("/", api).request("/library/album-keys");
+  assert.equal(unsigned.status, 401);
 });
