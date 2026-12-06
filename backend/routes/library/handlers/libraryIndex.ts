@@ -29,6 +29,7 @@ import {
   scheduleLibraryScan,
 } from "../../../services/libraryScanWorker.ts";
 import { asAppError } from "../../../../lib/errors.ts";
+import { getLibraryTrackKeys } from "../../../services/libraryQuery/trackKeys.ts";
 import { LIBRARY_STATUSES } from "../../../../lib/libraryStatus.ts";
 import { getLibraryArtistPlays } from "../../../services/artistListening.ts";
 import {
@@ -75,6 +76,11 @@ const refreshInput = v.object({
   mode: v.optional(v.picklist(["quick", "full"])),
   albumId: v.optional(libraryItemId),
   artistId: v.optional(libraryItemId),
+});
+
+const trackKeysQuery = v.object({
+  source: v.optional(v.string()),
+  availableOnly: v.optional(v.string()),
 });
 
 const pageQuery = v.object({
@@ -230,6 +236,27 @@ export default new Hono<AppEnv>()
   })
   .get("/home", ...libraryHome)
   .get("/", ...libraryPage)
+  // fork-only: every library song as (artist, title) in one response; ETag = library revision
+  .get("/track-keys", requireAuth, validate("query", trackKeysQuery), (c) => {
+    const query = c.req.valid("query");
+    try {
+      const keys = getLibraryTrackKeys({
+        source: query.source,
+        availableOnly: resolveAvailableOnly(query.availableOnly),
+      });
+      const etag = `"tk-${keys.revision}-${query.source ?? ""}-${query.availableOnly ?? ""}"`;
+      c.header("ETag", etag);
+      c.header("Cache-Control", "private, no-cache");
+      if (c.req.header("If-None-Match") === etag) return c.body(null, 304);
+      return c.json(keys, 200);
+    } catch (error) {
+      const failure = asAppError(error);
+      if (failure?.message.startsWith("Unsupported library source:")) {
+        return c.json({ error: failure.message }, 400);
+      }
+      return c.json({ error: "Failed to read library track keys", message: failure?.message }, 500);
+    }
+  })
   .get("/favorites", requireAuth, noCache, (c) => {
     const { library, ...favorites } = getLibraryFavorites(c.var.user);
     return c.json({ ...favorites, library: toPublicLibrary(library) }, 200);
