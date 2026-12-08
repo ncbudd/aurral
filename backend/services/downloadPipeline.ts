@@ -242,12 +242,21 @@ export function buildNextSourcePayload(
     ? new Set(payload.allowedSources)
     : null;
   const job = payload.jobId ? downloadTracker.getJob(payload.jobId) : null;
-  const sources = getEnabledDownloadSources(sourceOrder(payload)).filter(
+  const eligible = getEnabledDownloadSources(sourceOrder(payload)).filter(
     (source) =>
       (!allowedSources || allowedSources.has(source.id)) &&
       (payload?.albumGrab !== true || isAlbumGrabSource(source)) &&
       servesRequest(source, job),
   );
+  // LOCAL PATCH (song first): a person's single song asks Usenet, which searches
+  // for whole releases, only after the sources that look for the song itself.
+  const sources =
+    job && downloadTracker.isDirectRequest(job)
+      ? [
+          ...eligible.filter((source) => source.id !== "usenet"),
+          ...eligible.filter((source) => source.id === "usenet"),
+        ]
+      : eligible;
   if (sources.length === 0) return null;
   const tried = new Set(Array.isArray(payload?.triedSources) ? payload.triedSources : []);
   const sourceErrors = Array.isArray(payload?.sourceErrors) ? [...payload.sourceErrors] : [];

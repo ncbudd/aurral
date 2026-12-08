@@ -13,6 +13,7 @@ import {
 } from "./downloadJobs/downloadTracker.ts";
 import {
   buildAlbumSearchTiers,
+  limitSongRequestTiers,
   buildTrackSearchTiers,
   selectRankedMatchAttempts,
 } from "./downloadJobs/trackSearchQueries.ts";
@@ -1031,6 +1032,14 @@ async function advanceSlskdSearch(
   return { aggregated, searchIds, queryCount: index };
 }
 
+// LOCAL PATCH (song first): a person's single song asks fewer album-style queries.
+function songRequestTiers(job: SlskdJob, resolvedTrack: TrackSearchContext) {
+  const tiers = buildSlskdSearchTierGroups(resolvedTrack);
+  return downloadTracker.isDirectRequest(job as never)
+    ? limitSongRequestTiers(tiers, { artistName: resolvedTrack.artistName })
+    : tiers;
+}
+
 async function handleSearch(payload: SlskdPayload, helpers: SlskdHelpers) {
   const job: SlskdJob | null = downloadTracker.getJob(payload.jobId);
   if (!job) return null;
@@ -1054,7 +1063,7 @@ async function handleSearch(payload: SlskdPayload, helpers: SlskdHelpers) {
     payload.searchQueries ||
     (albumJobs
       ? buildAlbumSearchTiers({ ...resolvedTrack, compilation: release?.compilation === true })
-      : buildSlskdSearchTierGroups(resolvedTrack)
+      : songRequestTiers(job, resolvedTrack)
     ).flatMap((tier) => tier.queries);
   const currentTier = payload.upgradeForJobId
     ? downloadTracker.getJob(payload.upgradeForJobId)?.qualityTier
