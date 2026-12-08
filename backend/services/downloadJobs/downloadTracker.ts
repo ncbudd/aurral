@@ -87,6 +87,8 @@ export type DownloadCause = {
 };
 // A request group of at most this many songs is a person's request, not a bulk grab.
 export const DIRECT_REQUEST_MAX_GROUP = 3;
+export const USER_REQUEST_MAX_GROUP = 40;
+export const USER_REQUEST_FRESH_MS = 6 * 60 * 60 * 1000;
 const storedMediaQualitySchema = v.object({
   format: lenient(v.optional(v.string())),
   bitrate: lenient(v.optional(v.number())),
@@ -2308,6 +2310,25 @@ export class DownloadTracker {
       groupSizes?.set(group, size);
     }
     return size <= DIRECT_REQUEST_MAX_GROUP;
+  }
+
+  // LOCAL PATCH (person's request): a song or album a person just asked for, as opposed to
+  // bulk work. Bulk grabs and quality upgrades must never hold the slots a person's request
+  // needs, so these jobs may use reserved worker slots and a little room past the source
+  // limits. Fresh (queued within 6 hours), library-owned, not an upgrade, and from a request
+  // group of at most USER_REQUEST_MAX_GROUP songs, so a bulk request cannot claim it.
+  isUserRequest(job: DownloadJob | null | undefined, groupSizes?: Map<string, number>) {
+    if (!job || job.cause?.kind !== "request" || job.upgradeForJobId) return false;
+    if (String(job.playlistType || "library") !== "library") return false;
+    if (Date.now() - Number(job.createdAt ?? 0) > USER_REQUEST_FRESH_MS) return false;
+    const group = job.requestGroupId;
+    if (!group) return true;
+    let size = groupSizes?.get(group);
+    if (size === undefined) {
+      size = countRequestGroupStmt.get(group)?.count ?? 0;
+      groupSizes?.set(group, size);
+    }
+    return size <= USER_REQUEST_MAX_GROUP;
   }
 
   getNextPendingMatching(

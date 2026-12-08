@@ -389,13 +389,20 @@ export function countSourceJobs(source: string, exceptJobId: string | null = nul
   return sourceSteps(exceptJobId).filter((step) => step.source === source).length;
 }
 
+// LOCAL PATCH (person's request): a request a person made may go this far past the source
+// limits, so bulk work waiting for a source cannot keep it waiting too.
+export const USER_REQUEST_EXTRA_ROOM = 2;
+
 function sourceHasRoom(source: string, jobId: string | null | undefined) {
-  if (source === "slskd" && countSlskdSearches(jobId ?? null) >= slskdSearchLimit()) return false;
+  const person = Boolean(jobId && downloadTracker.isUserRequest(downloadTracker.getJob(jobId)));
+  const extra = person ? USER_REQUEST_EXTRA_ROOM : 0;
+  if (source === "slskd" && countSlskdSearches(jobId ?? null) >= slskdSearchLimit() + extra)
+    return false;
   // LOCAL PATCH (direct requests): a person's single song is not held back by
   // the job limit that spreads bulk work over the sources.
   if (jobId && downloadTracker.isDirectRequest(downloadTracker.getJob(jobId))) return true;
   const max = sourceNumber(source, "maxJobs");
-  return max === 0 || countSourceJobs(source, jobId ?? null) < max;
+  return max === 0 || countSourceJobs(source, jobId ?? null) < max + extra;
 }
 
 export const resetSourceSpread = () => {
