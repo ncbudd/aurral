@@ -17,7 +17,7 @@ import { libraryManager } from "./libraryManager.ts";
 import { isSameSongTitle } from "./trackMatching/titleText.ts";
 import { artistNameKey } from "./apiClients/deezer.ts";
 import type { RequestUser } from "../middleware/requestUser.ts";
-import { getAlbumByMbid as getMetadataAlbumByMbid } from "./providers/metadataProvider.ts";
+import { rememberAlbumFollowUp } from "./songFirstAlbum.ts";
 
 type SongRequester = Pick<RequestUser, "id" | "username" | "role" | "permissions"> | null;
 
@@ -70,68 +70,9 @@ export function findQueuedLibraryTrackJob({
   return downloadTracker.findOpenLibraryTrackJob({ trackMbid, artistName, trackName });
 }
 
-// LOCAL PATCH (whole album): a song someone asks for brings its whole album,
-// so the Library grows by albums and people request less often. The album is
-// requested like any album; the song is then the album's own job for it, so
-// it downloads once, filed under the album.
-const NOT_WHOLE_ALBUM_TYPES = new Set([
-  "compilation",
-  "remix",
-  "live",
-  "dj-mix",
-  "mixtape/street",
-  "demo",
-  "interview",
-  "spokenword",
-  "audio drama",
-]);
-
-async function queueWholeAlbum(track: DownloadTrackInput, user: SongRequester | undefined) {
-  const albumMbid = String(track.albumMbid || "").trim();
-  const albumName = String(track.albumName || "").trim();
-  const artistMbid = String(track.artistMbid || "").trim();
-  const artistName = String(track.artistName || "").trim();
-  if (!albumMbid || !albumName || !artistMbid || !artistName) return null;
-  // Only a studio album, EP or single is brought whole: a song credited to a
-  // remix EP, a live album or a greatest-hits set downloads on its own.
-  try {
-    const group = await getMetadataAlbumByMbid(albumMbid);
-    const types = (group?.secondaryTypes || []).map((type: string) => type.toLowerCase());
-    if (!group || types.some((type: string) => NOT_WHOLE_ALBUM_TYPES.has(type))) return null;
-  } catch {
-    return null;
-  }
-  try {
-    await libraryManager.requestAlbumFromSearch({
-      albumMbid,
-      albumName,
-      artistMbid,
-      artistName,
-      releaseMbid: track.releaseMbid || null,
-      user,
-    });
-  } catch (error) {
-    logger.warn("library", "Whole-album request for a song failed; queueing the song alone", {
-      error: asAppError(error)?.message,
-    });
-    return null;
-  }
-  // LOCAL PATCH (requests stall): the album's jobs, not every job.
-  const albumJobs = downloadTracker
-    .getByAlbumMbids([albumMbid])
-    .filter(
-      (job) =>
-        job.playlistType === "library" &&
-        String(job.albumMbid || "").toLowerCase() === albumMbid.toLowerCase(),
-    );
-  return findActiveSameSongJob(albumJobs, {
-    artistName: track.artistName,
-    trackName: track.trackName,
-    // by title and length, not recording: the album's recording of the song
-    // may differ from the one asked for (a single's), and is the one wanted
-    durationMs: track.durationMs ?? null,
-  });
-}
+// LOCAL PATCH (song first): a song someone asks for downloads alone and
+// first. Once it is in, the rest of its album follows as background work
+// (see songFirstAlbum.ts), so the person is not kept waiting for a whole album.
 
 // Asking for a track is the user's way to want it again, so it also clears an
 // exclusion left by deleting it. An automatic request from artist monitoring
@@ -169,21 +110,6 @@ export async function requestLibraryTrack(
   if (automatic && track.trackMbid && libraryTrackStmt.get(track.trackMbid)) {
     return { queued: false, skipped: true };
   }
-  if (!automatic) {
-    const albumJob = await queueWholeAlbum(track, user);
-    if (albumJob) {
-      if (albumJob.status === "saved") {
-        downloadTracker.setPending(albumJob.id, null, {
-          cause: { kind: "request", playlistId: null },
-        });
-      }
-      // the asked-for song keeps its place ahead of other albums' backlog
-      if (downloadTracker.getJob(albumJob.id)?.status === "pending") {
-        downloadTracker.queueFirst([albumJob.id]);
-      }
-      return { queued: true, jobId: albumJob.id, alreadyQueued: true, wholeAlbum: true };
-    }
-  }
   const monitoredTrack = automatic
     ? null
     : await libraryManager.monitorTrack({
@@ -195,6 +121,7 @@ export async function requestLibraryTrack(
     for (const jobId of monitoredTrack.queuedJobIds) {
       recordTrackJobQueued(downloadTracker.getJob(jobId), user);
     }
+    if (!automatic) await rememberAlbumFollowUp(monitoredTrack.queuedJobIds[0], track);
     return {
       queued: monitoredTrack.queuedJobIds.length > 0,
       jobId: monitoredTrack.queuedJobIds[0] || null,
@@ -207,6 +134,7 @@ export async function requestLibraryTrack(
   if (existingJob?.status === "saved") {
     downloadTracker.setPending(existingJob.id, null, { cause });
     recordTrackJobQueued(downloadTracker.getJob(existingJob.id), user);
+    if (!automatic) await rememberAlbumFollowUp(existingJob.id, track);
     return { queued: true, jobId: existingJob.id };
   }
   if (existingJob) {
@@ -233,5 +161,6 @@ export async function requestLibraryTrack(
 
   downloadTracker.setPending(jobId);
   recordTrackJobQueued(downloadTracker.getJob(jobId), user);
+  if (!automatic) await rememberAlbumFollowUp(jobId, track);
   return { queued: true, jobId };
 }

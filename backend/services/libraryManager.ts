@@ -2605,6 +2605,7 @@ export class LibraryManager {
     artistName,
     releaseMbid = null,
     user = null,
+    cause,
   }: {
     albumMbid?: string | null;
     albumName?: string | null;
@@ -2612,6 +2613,7 @@ export class LibraryManager {
     artistName?: string | null;
     releaseMbid?: string | null;
     user?: LibraryUser;
+    cause?: JobCause;
   } = {}) {
     const normalizedAlbumMbid = String(albumMbid || "").trim();
     const normalizedAlbumName = String(albumName || "").trim();
@@ -2665,7 +2667,7 @@ export class LibraryManager {
       artist.id,
       normalizedAlbumMbid,
       normalizedAlbumName,
-      { user, releaseMbid },
+      { user, releaseMbid, ...(cause && { cause }) },
     );
     throwLibraryError(album);
     return {

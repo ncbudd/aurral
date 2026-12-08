@@ -455,3 +455,44 @@ export function selectRankedMatchAttempts<
 
   return selected;
 }
+
+// LOCAL PATCH (song first): a song a person asked for is found by its own title
+// first. Its album-style tiers (artist and album, with or without the year, the
+// core title, a volume variant, wildcards and the album alone) stop after
+// SONG_REQUEST_ALBUM_TIERS, and an artist alias written in CJK script is only
+// asked for an artist who has a CJK name of their own, because folders of a
+// Latin-script artist are not named with a katakana alias.
+export const SONG_REQUEST_ALBUM_TIERS = 2;
+const ALBUM_STYLE_TIERS = new Set([
+  "base_album",
+  "album_without_year",
+  "core_album",
+  "volume_variant",
+  "wildcard_album",
+  "alias_album",
+  "album_track",
+  "album_only",
+]);
+const ALIAS_TIERS = new Set(["alias_album", "alias_track"]);
+const CJK_PATTERN = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u;
+
+export function limitSongRequestTiers<Tier extends { name: string; queries: string[] }>(
+  tiers: Tier[],
+  {
+    artistName,
+    maxAlbumTiers = SONG_REQUEST_ALBUM_TIERS,
+  }: { artistName?: string | null; maxAlbumTiers?: number } = {},
+) {
+  const cjkArtist = CJK_PATTERN.test(String(artistName || ""));
+  let albumTiers = 0;
+  return tiers
+    .filter((tier) => {
+      if (ALIAS_TIERS.has(tier.name) && !cjkArtist) {
+        return !tier.queries.some((query) => CJK_PATTERN.test(query));
+      }
+      if (!ALBUM_STYLE_TIERS.has(tier.name)) return true;
+      albumTiers += 1;
+      return albumTiers <= maxAlbumTiers;
+    })
+    .map((tier, index) => ({ ...tier, tier: index }));
+}
