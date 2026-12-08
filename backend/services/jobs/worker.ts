@@ -31,6 +31,10 @@ interface WorkerOptions<Payload> {
   onFinalFailure?: (job: TypedJob<Payload>, error: unknown) => unknown;
   onLoopError?: (error: unknown) => void;
   shouldLogFailure?: (job: TypedJob<Payload>) => boolean;
+  // Jobs run at once. Default 1: one job at a time, in claim order. A queue whose jobs mostly
+  // wait on the network (download-pipeline steps) sets more, so one slow step does not hold
+  // every step behind it.
+  concurrency?: number;
 }
 
 interface RegisteredWorker {
@@ -140,20 +144,23 @@ export function createJobWorker<Payload extends object>(
     onFinalFailure,
     onLoopError,
     shouldLogFailure = () => true,
+    concurrency = 1,
   }: WorkerOptions<Payload>,
 ) {
   const { name } = queue;
   let running = false;
   let stopRequested = false;
   let loopPromise: Promise<void> | null = null;
-  let jobController: AbortController | null = null;
-  let activeInterruptible = false;
+  // Every running job's controller, with whether a shutdown may interrupt it.
+  const activeJobs = new Set<{ controller: AbortController; interruptible: boolean }>();
   let woken = false;
-  let wakeUp: (() => void) | null = null;
+  const wakeUps = new Set<() => void>();
+  const loopCount = Math.max(1, Math.floor(Number(concurrency) || 1));
 
   onQueueWake(name, () => {
-    woken = true;
-    wakeUp?.();
+    // Every idle loop looks for work; with none idle the next loop to finish a job does.
+    if (wakeUps.size === 0) woken = true;
+    for (const wake of [...wakeUps]) wake();
   });
 
   const canInterrupt = (payload: Payload) =>
@@ -173,11 +180,10 @@ export function createJobWorker<Payload extends object>(
       timer?.unref?.();
       function done() {
         if (timer) clearTimeout(timer);
-        wakeUp = null;
-        woken = false;
+        wakeUps.delete(done);
         resolve();
       }
-      wakeUp = done;
+      wakeUps.add(done);
     });
   }
 
@@ -224,8 +230,9 @@ export function createJobWorker<Payload extends object>(
     }
     onJobDequeue?.(job.payload, job);
     const controller = new AbortController();
-    jobController = controller;
-    activeInterruptible = canInterrupt(job.payload);
+    const activeInterruptible = canInterrupt(job.payload);
+    const active = { controller, interruptible: Boolean(activeInterruptible) };
+    activeJobs.add(active);
     if (stopRequested && activeInterruptible) {
       controller.abort(jobInterruption("Background worker shutting down"));
     }
@@ -296,41 +303,53 @@ export function createJobWorker<Payload extends object>(
       activeJobCount -= 1;
       clearInterval(heartbeat);
       resources.prepared?.release?.();
-      jobController = null;
-      activeInterruptible = false;
+      activeJobs.delete(active);
       if (announced && process.connected && process.send) {
         process.send({ type: "job-finished", queue: name, jobId: job.id });
       }
     }
   }
 
+  // One claim loop. With concurrency above 1 several run side by side, each taking the next
+  // due job, so the queue's priority and run_at order still decide who goes first.
+  async function claimLoop() {
+    while (!stopRequested) {
+      const job = queue.claim();
+      if (!job) {
+        await waitForWork();
+        continue;
+      }
+      const parsed = v.safeParse(schema, job.payload);
+      if (!parsed.success) {
+        const reason = v.summarize(parsed.issues);
+        logger.error("jobs", "Job payload unreadable", { queue: name, jobId: job.id, reason });
+        job.fail(`Aurral can't read this job: ${reason}`);
+        continue;
+      }
+      if (stopRequested) {
+        job.requeue({ refundAttempt: true });
+        break;
+      }
+      await reloadChangedCaches(name);
+      await runJob(job.withPayload(parsed.output));
+    }
+  }
+
   async function runLoop() {
     let failed = false;
     try {
-      while (!stopRequested) {
-        const job = queue.claim();
-        if (!job) {
-          await waitForWork();
-          continue;
-        }
-        const parsed = v.safeParse(schema, job.payload);
-        if (!parsed.success) {
-          const reason = v.summarize(parsed.issues);
-          logger.error("jobs", "Job payload unreadable", { queue: name, jobId: job.id, reason });
-          job.fail(`Aurral can't read this job: ${reason}`);
-          continue;
-        }
-        if (stopRequested) {
-          job.requeue({ refundAttempt: true });
-          break;
-        }
-        await reloadChangedCaches(name);
-        await runJob(job.withPayload(parsed.output));
-      }
-    } catch (error) {
-      failed = true;
-      if (onLoopError) onLoopError(error);
-      else console.error(`[${name}] loop error:`, error);
+      await Promise.all(
+        Array.from({ length: loopCount }, () =>
+          claimLoop().catch((error: unknown) => {
+            // One loop failing stops the others too, then the worker restarts as a whole.
+            failed = true;
+            stopRequested = true;
+            for (const wake of [...wakeUps]) wake();
+            if (onLoopError) onLoopError(error);
+            else console.error(`[${name}] loop error:`, error);
+          }),
+        ),
+      );
     } finally {
       running = false;
       loopPromise = null;
@@ -351,9 +370,9 @@ export function createJobWorker<Payload extends object>(
 
   function stop() {
     stopRequested = true;
-    wakeUp?.();
-    if (activeInterruptible) {
-      jobController?.abort(jobInterruption("Background worker shutting down"));
+    for (const wake of [...wakeUps]) wake();
+    for (const { controller, interruptible } of activeJobs) {
+      if (interruptible) controller.abort(jobInterruption("Background worker shutting down"));
     }
     return loopPromise ?? Promise.resolve();
   }

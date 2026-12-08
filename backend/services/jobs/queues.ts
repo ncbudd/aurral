@@ -91,6 +91,13 @@ export const flowRunQueue = playlistQueue(
 );
 
 const PIPELINE_PHASE_PRIORITY = { search: 0, poll: 10, download: 20, finalize: 30 };
+// A step of a request a person made goes ahead of every bulk step, whatever its phase, so a
+// request is not held up by the bulk steps that came due before it.
+const PERSON_REQUEST_PRIORITY = 40;
+let isPersonRequestJob: (jobId: string) => boolean = () => false;
+export const setPersonRequestCheck = (check: (jobId: string) => boolean) => {
+  isPersonRequestJob = check;
+};
 
 export const downloadPipelineQueue = defineQueue<PipelinePayload>({
   name: "download-pipeline",
@@ -106,7 +113,11 @@ export const downloadPipelineQueue = defineQueue<PipelinePayload>({
   priority: (payload) => {
     const phase = String(payload.phase || "").toLowerCase();
     const base = isOwnKey(PIPELINE_PHASE_PRIORITY, phase) ? PIPELINE_PHASE_PRIORITY[phase] : 0;
-    return base - (payload.upgrade ? 100 : 0);
+    const person =
+      !payload.upgrade && payload.jobId && isPersonRequestJob(String(payload.jobId))
+        ? PERSON_REQUEST_PRIORITY
+        : 0;
+    return base + person - (payload.upgrade ? 100 : 0);
   },
   onAbandoned: (job) => {
     const payload = parseJobPayload(job.payload);
