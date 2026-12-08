@@ -64,6 +64,10 @@ const MAX_CONCURRENCY = MAX_WORKER_CONCURRENCY;
 // mixes) never started. When the normal slots are full, up to this many more open for flow-mix
 // songs only. Static playlists and library requests never use them.
 export const MIX_RESERVED_SLOTS = 2;
+// LOCAL PATCH (person's request): quality upgrades and bulk grabs waiting for a source fill the
+// worker's whole admission ceiling for hours, so a song a person asked for sat pending behind
+// them. When the normal slots are full, a person's requests may run up to this many at once.
+export const REQUEST_RESERVED_SLOTS = 3;
 const JOB_COOLDOWN_MS = 750;
 const REUSE_REPAIR_INTERVAL_MS = 30 * 60 * 1000;
 const WORKER_STOPPED_CODE = "WORKER_STOPPED";
@@ -348,6 +352,36 @@ export class DownloadWorker {
     );
   }
 
+  // Requests a person made that hold a slot: running in this worker or searching in the pipeline.
+  _countUserRequestsInFlight() {
+    let busy = 0;
+    const sizes = new Map<string, number>();
+    for (const id of this.activeJobs.keys()) {
+      if (downloadTracker.isUserRequest(downloadTracker.getJob(id), sizes)) busy += 1;
+    }
+    for (const entry of downloadPipelineQueue.list()) {
+      const jobId = typeof entry.payload?.jobId === "string" ? entry.payload.jobId : null;
+      if (entry.payload?.phase !== "search" || !jobId || this.activeJobs.has(jobId)) continue;
+      if (downloadTracker.isUserRequest(downloadTracker.getJob(jobId), sizes)) busy += 1;
+    }
+    return busy;
+  }
+
+  // Next request a person made for a reserved slot, or null when those slots are taken.
+  _getReservedRequestJob() {
+    if (this._countUserRequestsInFlight() >= REQUEST_RESERVED_SLOTS) return null;
+    const now = Date.now();
+    const sizes = new Map<string, number>();
+    return downloadTracker.getNextPendingMatching(
+      (job) =>
+        downloadTracker.isUserRequest(job, sizes) &&
+        !this.activeJobs.has(job.id) &&
+        !((this.releaseWaits.get(job.id)?.readyAt ?? 0) > now) &&
+        isPlaylistOwnerActive(job?.playlistId || job?.playlistType),
+      null,
+    );
+  }
+
   _getNextReadyPendingJob(lastPlaylistType: string | null = null) {
     const now = Date.now();
     return downloadTracker.getNextPendingMatching(
@@ -584,7 +618,7 @@ export class DownloadWorker {
         this._maybeStopWhenIdle();
         return;
       }
-      while (this.activeCount < concurrency + MIX_RESERVED_SLOTS) {
+      while (this.activeCount < concurrency + MIX_RESERVED_SLOTS + REQUEST_RESERVED_SLOTS) {
         let job: DownloadJob | null | undefined;
         const pipeline = countPipelineSearches();
         if (
@@ -592,7 +626,7 @@ export class DownloadWorker {
           this.activeCount + pipeline.searching >= concurrency ||
           pipeline.waiting >= concurrency * 4
         ) {
-          job = this._getReservedMixJob();
+          job = this._getReservedMixJob() ?? this._getReservedRequestJob();
           if (!job) {
             this._scheduleProcessIn(SEARCH_SLOT_RECHECK_MS);
             break;
