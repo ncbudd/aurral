@@ -74,7 +74,7 @@ function hasAudioCategory(release: UsenetRelease) {
   const categories = Array.isArray(release?.categories) ? release.categories : [];
   if (categories.length === 0) return true;
   const ids = categories.map(Number).filter((id) => Number.isFinite(id));
-  if (ids.length > 0 && ids.every((id) => id === 3020)) return false;
+  if (ids.includes(3020)) return false;
   return ids.some((id) => id >= AUDIO_CATEGORY_MIN && id <= AUDIO_CATEGORY_MAX && id !== 3020);
 }
 
