@@ -225,6 +225,72 @@ const SOULSEEK_LOGIN_WAIT_LIMIT_MS = 45 * 60 * 1000;
 // next source instead of holding one of Aurral's slskd search slots forever.
 // A search that runs is already bounded by its windows in slskdClient.
 const SLSKD_QUEUED_SEARCH_LIMIT_MS = 15 * 60 * 1000;
+// LOCAL PATCH (stalled-search / logout recovery): pause bulk slskd dispatch with
+// exponential backoff when Soulseek is logged out or queued searches repeatedly stall,
+// preserving capacity for interactive user requests and recovery probes.
+export const SLSKD_BULK_BACKOFF_INITIAL_MS = 2 * 60 * 1000;
+export const SLSKD_BULK_BACKOFF_MAX_MS = 15 * 60 * 1000;
+export const SLSKD_STALL_PAUSE_THRESHOLD = 2;
+
+let slskdBulkPausedUntil = 0;
+let slskdBulkBackoffMs = 0;
+let slskdConsecutiveStalls = 0;
+let slskdBulkPauseReason: string | null = null;
+
+function pauseSlskdBulkDispatch(reason: string, now = Date.now()) {
+  const nextMs = slskdBulkBackoffMs
+    ? Math.min(slskdBulkBackoffMs * 2, SLSKD_BULK_BACKOFF_MAX_MS)
+    : SLSKD_BULK_BACKOFF_INITIAL_MS;
+  slskdBulkBackoffMs = nextMs;
+  slskdBulkPausedUntil = Math.max(slskdBulkPausedUntil, now + nextMs);
+  slskdBulkPauseReason = reason;
+  logger.warn("slskd", "Pausing bulk slskd dispatch to allow recovery", {
+    reason,
+    pauseMinutes: Math.round(nextMs / 60000),
+  });
+}
+
+export function recordSlskdLoggedOut(detail?: string, now = Date.now()) {
+  pauseSlskdBulkDispatch(detail || "soulseek_logged_out", now);
+}
+
+export function recordSlskdQueuedStall(now = Date.now()) {
+  slskdConsecutiveStalls += 1;
+  if (slskdConsecutiveStalls >= SLSKD_STALL_PAUSE_THRESHOLD) {
+    pauseSlskdBulkDispatch(`stalled_queued_searches(${slskdConsecutiveStalls})`, now);
+  }
+}
+
+export function recordSlskdHealthy() {
+  if (slskdBulkPausedUntil > 0 || slskdConsecutiveStalls > 0) {
+    logger.info("slskd", "slskd search recovered; resuming bulk dispatch");
+  }
+  slskdBulkPausedUntil = 0;
+  slskdBulkBackoffMs = 0;
+  slskdConsecutiveStalls = 0;
+  slskdBulkPauseReason = null;
+}
+
+export function isSlskdBulkPaused(now = Date.now()) {
+  return now < slskdBulkPausedUntil;
+}
+
+export function getSlskdBulkBackoffState(now = Date.now()) {
+  return {
+    paused: now < slskdBulkPausedUntil,
+    pausedUntil: slskdBulkPausedUntil,
+    backoffMs: slskdBulkBackoffMs,
+    consecutiveStalls: slskdConsecutiveStalls,
+    reason: slskdBulkPauseReason,
+  };
+}
+
+export function resetSlskdBulkBackoff() {
+  slskdBulkPausedUntil = 0;
+  slskdBulkBackoffMs = 0;
+  slskdConsecutiveStalls = 0;
+  slskdBulkPauseReason = null;
+}
 export const SLSKD_NOT_CONFIGURED_MESSAGE =
   "slskd is not configured. Enable slskd and add its Server URL in Settings → Downloads to enable Soulseek downloads for flows and playlists.";
 
@@ -833,6 +899,7 @@ function waitForSoulseekLogin(
     );
   }
   if (!payload.soulseekLoggedOutSince) {
+    recordSlskdLoggedOut(detail);
     logger.warn("slskd", "Soulseek is not logged in; waiting for slskd to log in", {
       jobId: job.id,
       phase: payload.phase,
@@ -956,6 +1023,7 @@ async function advanceSlskdSearch(
     const queuedMs = Date.now() - monitor.startedAt;
     if (!result.done && monitor.queued && queuedMs >= SLSKD_QUEUED_SEARCH_LIMIT_MS) {
       const failure = `slskd didn't start the search within ${SLSKD_QUEUED_SEARCH_LIMIT_MS / 60000} minutes`;
+      recordSlskdQueuedStall();
       logger.warn("slskd", `${failure}; deleting it and moving to the next source`, {
         jobId: payload.jobId,
         searchId: activeSearch.id,
@@ -971,6 +1039,7 @@ async function advanceSlskdSearch(
       };
     }
     if (!result.done) {
+      if (!monitor.queued) recordSlskdHealthy();
       return {
         payload: {
           ...payload,
@@ -980,6 +1049,7 @@ async function advanceSlskdSearch(
         },
       };
     }
+    recordSlskdHealthy();
     searchMonitors.delete(activeSearch.id);
     const results = slskdClient.flattenSearchResults(result.data);
     searchResults.set(activeSearch.query, results);

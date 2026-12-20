@@ -14,7 +14,9 @@ import {
 import {
   discardSlskdSearch,
   discardSlskdWork,
+  isSlskdBulkPaused,
   processSlskdPipelinePayload,
+  resetSlskdBulkBackoff,
   SLSKD_NOT_CONFIGURED_MESSAGE,
 } from "./slskdOrchestrator.ts";
 import {
@@ -404,6 +406,7 @@ export const USER_REQUEST_EXTRA_ROOM = 2;
 
 function sourceHasRoom(source: string, jobId: string | null | undefined) {
   const person = Boolean(jobId && downloadTracker.isUserRequest(downloadTracker.getJob(jobId)));
+  if (source === "slskd" && !person && isSlskdBulkPaused()) return false;
   const extra = person ? USER_REQUEST_EXTRA_ROOM : 0;
   if (source === "slskd" && countSlskdSearches(jobId ?? null) >= slskdSearchLimit() + extra)
     return false;
@@ -416,6 +419,7 @@ function sourceHasRoom(source: string, jobId: string | null | undefined) {
 
 export const resetSourceSpread = () => {
   resetAlbumShareRotation();
+  resetSlskdBulkBackoff();
   pickedSources.clear();
   noClientSince.clear();
 };

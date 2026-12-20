@@ -166,6 +166,8 @@ export default new Hono<AppEnv>()
               name: str((ctx as Record<string, unknown>).name),
               query: str((ctx as Record<string, unknown>).query),
               seed_ids: ids((ctx as Record<string, unknown>).seed_ids)?.slice(0, 50),
+              slot: str((ctx as Record<string, unknown>).slot, 64),
+              queue_id: str((ctx as Record<string, unknown>).queue_id, 64),
             }
           : undefined;
     const payload: Record<string, unknown> = { user_id: Number(c.var.user.id), context };
@@ -184,6 +186,8 @@ export default new Hono<AppEnv>()
         return c.json({ error: "song and event are required" }, 400);
       payload.song = song;
       payload.event = event;
+      const eventId = str(body.event_id, 64);
+      if (eventId) payload.event_id = eventId;
     }
     try {
       const r = await fetch(VIBE_URL.replace(/\/vibe$/, `/v1/${op}`), {
@@ -195,8 +199,9 @@ export default new Hono<AppEnv>()
       const data = (await r.json().catch(() => ({}))) as Record<string, unknown>;
       if (!r.ok) return c.json({ error: "Mix engine failed", status: r.status }, 502);
       return c.json(data, 200);
-    } catch {
-      return c.json({ error: "Mix engine unavailable" }, 503);
+    } catch (err) {
+      const isTimeout = err instanceof Error && (err.name === "TimeoutError" || err.name === "AbortError");
+      return c.json({ error: isTimeout ? "Mix engine timed out" : "Mix engine unavailable" }, isTimeout ? 504 : 503);
     }
   })
   .get("/mix/why", requireAuth, requireUserAccount, async (c) => {
