@@ -282,6 +282,12 @@ export async function recordPipelineJobSuccess({
   await runCommittedTrackPostActions(job, committedFinalPath, albumName);
   if (onSuccess) await onSuccess();
   recordTrackJobCompleted(downloadTracker.getJob(job.id) ?? job);
+  // LOCAL PATCH (song first): the song is in, so its album follows as background work.
+  if (committedFinalPath) {
+    void import("./songFirstAlbum.ts")
+      .then(({ queueAlbumAfterSong }) => queueAlbumAfterSong(job.id))
+      .catch(() => undefined);
+  }
   await notifyCompletedTrack(job, committedFinalPath, albumName);
   return true;
 }

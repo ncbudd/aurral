@@ -1031,10 +1031,10 @@ test("release ranking leaves video-only Prowlarr categories and clear video titl
       { protocol: "torrent" },
     )[0];
 
-  for (const categories of [[3020], [2000], [5000], [3020, 5000]]) {
+  for (const categories of [[3020], [2000], [5000], [3020, 5000], [3000, 3020]]) {
     assert.equal(rankedRelease(categories)?.releaseAdmissible, false, categories.join("+"));
   }
-  for (const categories of [[3000, 3020], [3010], []]) {
+  for (const categories of [[3000], [3010], []]) {
     assert.equal(rankedRelease(categories)?.releaseAdmissible, true, categories.join("+"));
   }
 
