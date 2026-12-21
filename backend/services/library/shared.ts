@@ -49,7 +49,12 @@ export type LibraryCollection = {
   albums: LibraryAlbumRecord[];
   tracks: LibraryTrackRecord[];
 };
-export type LibraryFailure = { error: string; statusCode: number; code?: string };
+export type LibraryFailure = {
+  error: string;
+  statusCode: number;
+  code?: string;
+  retryAfterSeconds?: number;
+};
 export type LibraryDeletion =
   | { success: true; remains?: boolean }
   | { success: false; error: string; statusCode?: number; code?: string | null };

@@ -5,8 +5,10 @@ import { jobActionsFor } from "./downloadJobs/jobAccess.ts";
 import { recordTrackJobQueued, requesterFromMetadata, stableId } from "./aurralHistoryService.ts";
 import { clearTrackMonitoringExclusion } from "./monitoringStore.ts";
 import {
+  clearTrackAttempts,
   downloadTracker,
-  JOB_STATUSES,
+  type DownloadJob,
+  findActiveSameSongJob,
   type DownloadTrackInput,
   type JobCause,
 } from "./downloadJobs/downloadTracker.ts";
@@ -17,6 +19,37 @@ import { keepInLibrary } from "./playlists/playlistLibrary.ts";
 import { downloadWorker } from "./downloadJobs/downloadWorker.ts";
 import { reuseTrackForPlaylist } from "./downloadJobs/fileReuse.ts";
 import { libraryManager } from "./libraryManager.ts";
+import { isSameSongTitle } from "./trackMatching/titleText.ts";
+import { artistNameKey } from "./apiClients/deezer.ts";
+import { rememberAlbumFollowUp } from "./songFirstAlbum.ts";
+
+type SongRequester = Pick<RequestUser, "id" | "username" | "role" | "permissions"> | null;
+
+// LOCAL PATCH (same-song requests): the Library has the song when a file of
+// the artist carries the same title with or without a decoration such as
+// "(Spider-Man: Into the Spider-Verse)".
+const ownedTitlesStmt = db.prepare<[string], { title: string; artistName: string | null }>(`
+  SELECT track.title AS title, COALESCE(track.artist_name, artist.name) AS artistName
+  FROM library_tracks AS track
+  JOIN library_media_files AS media ON media.track_id = track.id AND media.available = 1
+  LEFT JOIN library_albums AS album ON album.id = media.album_id
+  LEFT JOIN library_artists AS artist ON artist.id = album.artist_id
+  WHERE lower(track.title) LIKE ?
+  LIMIT 200
+`);
+
+export function ownsSameSong({
+  artistName,
+  trackName,
+}: Pick<DownloadTrackInput, "artistName" | "trackName">) {
+  const title = String(trackName || "").trim();
+  const artist = artistNameKey(artistName);
+  if (!title || !artist) return false;
+  const prefix = `${title.toLowerCase().slice(0, 3).replace(/[%_]/g, "")}%`;
+  return ownedTitlesStmt
+    .all(prefix)
+    .some((row) => artistNameKey(row.artistName) === artist && isSameSongTitle(row.title, title));
+}
 
 export function libraryDownloadIssues(user: RequestUser) {
   const issues = downloadTracker.getLibraryIssues();
@@ -48,12 +81,6 @@ const libraryTrackStmt = db.prepare("SELECT 1 FROM library_tracks WHERE mbid = ?
 const sameText = (left: unknown, right: unknown) =>
   String(left || "").toLocaleLowerCase() === String(right || "").toLocaleLowerCase();
 
-const UNFINISHED_STATUSES = JOB_STATUSES.filter(
-  (status) => status !== "done" && status !== "failed",
-);
-
-type QueueHistoryUser = Parameters<typeof recordTrackJobQueued>[1];
-
 function jobMatchesAlbumScope(
   job: Pick<DownloadTrackInput, "albumMbid" | "albumName">,
   albumMbid: string | null | undefined,
@@ -76,23 +103,39 @@ export function findQueuedLibraryTrackJob(
     trackMbid = null,
     albumMbid = null,
     albumName = null,
-  }: Pick<DownloadTrackInput, "artistName" | "trackName" | "trackMbid" | "albumMbid" | "albumName">,
+    durationMs = null,
+  }: Pick<
+    DownloadTrackInput,
+    "artistName" | "trackName" | "trackMbid" | "albumMbid" | "albumName" | "durationMs"
+  >,
   { includeCancelled = true } = {},
 ) {
-  const match = downloadTracker.getPlaylistSummaries("library", UNFINISHED_STATUSES).find((job) => {
-    if (!includeCancelled && job.status === "cancelled") return false;
-    const sameTrack = trackMbid
-      ? job.trackMbid === trackMbid
-      : sameText(job.artistName, artistName) && sameText(job.trackName, trackName);
-    return sameTrack && jobMatchesAlbumScope(job, albumMbid, albumName);
-  });
-  return match ? downloadTracker.getJob(match.id) : null;
+  const inScope = (job: DownloadJob | null) =>
+    job &&
+    (includeCancelled || job.status !== "cancelled") &&
+    jobMatchesAlbumScope(job, albumMbid, albumName)
+      ? job
+      : null;
+  // LOCAL PATCH (requests stall): the artist's working library jobs and the
+  // song's first open job, read narrowly instead of every job ever queued
+  // (hundreds of thousands after a big grab) twice per song request.
+  const activeJobs = downloadTracker
+    .getActiveLibraryJobsByArtist(artistName)
+    .filter((job) => jobMatchesAlbumScope(job, albumMbid, albumName));
+  return (
+    findActiveSameSongJob(activeJobs, { artistName, trackName, trackMbid, durationMs }) ??
+    inScope(downloadTracker.findOpenLibraryTrackJob({ trackMbid, artistName, trackName }))
+  );
 }
+
+// LOCAL PATCH (song first): a song someone asks for downloads alone and
+// first. Once it is in, the rest of its album follows as background work
+// (see songFirstAlbum.ts), so the person is not kept waiting for a whole album.
 
 async function tryMonitorExistingTrack(
   track: DownloadTrackInput,
   libraryTrackId: unknown,
-  user: QueueHistoryUser,
+  user: SongRequester,
 ) {
   const monitoredTrack = await libraryManager.monitorTrack({
     libraryTrackId,
@@ -104,6 +147,7 @@ async function tryMonitorExistingTrack(
   for (const jobId of monitoredTrack.queuedJobIds) {
     recordTrackJobQueued(downloadTracker.getJob(jobId), user);
   }
+  await rememberAlbumFollowUp(monitoredTrack.queuedJobIds[0], track);
   return {
     queued: monitoredTrack.queuedJobIds.length > 0,
     jobId: monitoredTrack.queuedJobIds[0] || null,
@@ -114,7 +158,7 @@ async function tryMonitorExistingTrack(
 async function enqueueNewLibraryTrackJob(
   track: DownloadTrackInput,
   cause: JobCause,
-  user: QueueHistoryUser,
+  user: SongRequester,
 ) {
   const jobId = downloadTracker.addJob(track, "library", { saved: true, cause });
   if (!jobId) return { error: "Track details are incomplete", statusCode: 400 };
@@ -135,18 +179,24 @@ async function enqueueNewLibraryTrackJob(
 
   downloadTracker.setPending(jobId);
   recordTrackJobQueued(downloadTracker.getJob(jobId), user);
+  if (cause.kind === "request") await rememberAlbumFollowUp(jobId, track);
   return { queued: true, jobId };
 }
 
-function reuseOrRecordExistingTrackJob(
+async function reuseOrRecordExistingTrackJob(
   track: DownloadTrackInput,
   cause: JobCause,
   automatic: boolean,
-  user: QueueHistoryUser,
+  user: SongRequester,
 ) {
   const existingJob = findQueuedLibraryTrackJob(
     automatic
-      ? { artistName: track.artistName, trackName: track.trackName, trackMbid: track.trackMbid }
+      ? {
+          artistName: track.artistName,
+          trackName: track.trackName,
+          trackMbid: track.trackMbid,
+          durationMs: track.durationMs,
+        }
       : track,
     { includeCancelled: automatic },
   );
@@ -154,6 +204,7 @@ function reuseOrRecordExistingTrackJob(
   if (existingJob.status === "saved") {
     downloadTracker.setPending(existingJob.id, null, { cause });
     recordTrackJobQueued(downloadTracker.getJob(existingJob.id), user);
+    if (!automatic) await rememberAlbumFollowUp(existingJob.id, track);
     return { queued: true, jobId: existingJob.id };
   }
   if (!automatic) recordTrackJobQueued(existingJob);
@@ -181,13 +232,15 @@ export async function requestLibraryTrack(
   track: DownloadTrackInput,
   options: {
     libraryTrackId?: unknown;
-    user?: QueueHistoryUser;
+    user?: SongRequester;
     automatic?: boolean;
   } = {},
 ) {
   const automatic = options.automatic === true;
   const user = options.user ?? null;
   if (!automatic) {
+    // a person asking again starts the song's attempt count over
+    clearTrackAttempts({ artistName: track.artistName, trackName: track.trackName });
     keepInLibrary(track);
     clearTrackMonitoringExclusion({
       mbid: track.trackMbid,
@@ -196,7 +249,12 @@ export async function requestLibraryTrack(
       title: track.trackName,
     });
   }
-  if (isTrackAlreadyOwned(track, automatic)) return { alreadyOwned: true as const, queued: false };
+  // A request for one track of a Library album fills that album, even when
+  // another album already holds the song.
+  const fillsAlbum = !automatic && options.libraryTrackId != null;
+  if (isTrackAlreadyOwned(track, automatic) || (!fillsAlbum && ownsSameSong(track))) {
+    return { alreadyOwned: true as const, queued: false };
+  }
 
   if (automatic) {
     if (track.trackMbid && libraryTrackStmt.get(track.trackMbid)) {
@@ -208,6 +266,6 @@ export async function requestLibraryTrack(
   }
 
   const cause: JobCause = { kind: automatic ? "monitoring" : "request", playlistId: null };
-  const existing = reuseOrRecordExistingTrackJob(track, cause, automatic, user);
+  const existing = await reuseOrRecordExistingTrackJob(track, cause, automatic, user);
   return existing ?? enqueueNewLibraryTrackJob(track, cause, user);
 }
