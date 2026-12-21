@@ -476,16 +476,6 @@ test("requesting a shared recording for another album downloads it instead of re
   assert.equal(partialJob.albumMbid, partialAlbumMbid);
   assert.equal(partialJob.trackMbid, sharedTrack.mbid);
 
-  const standaloneJobId = downloadTracker.addJob(
-    {
-      artistName: artist.name,
-      trackName: sharedTrack.title,
-      trackMbid: sharedTrack.mbid,
-    },
-    "library",
-  );
-  assert.ok(standaloneJobId != null);
-
   const unownedAlbumMbid = "eeeeeeee-eeee-4eee-8eee-000000000102";
   const onUnownedAlbum = await requestLibraryTrack({
     artistName: artist.name,
@@ -495,17 +485,9 @@ test("requesting a shared recording for another album downloads it instead of re
     albumMbid: unownedAlbumMbid,
     trackMbid: sharedTrack.mbid,
   });
-  assert.ok(
-    "jobId" in onUnownedAlbum &&
-      onUnownedAlbum.queued === true &&
-      !("alreadyQueued" in onUnownedAlbum),
-    JSON.stringify(onUnownedAlbum),
-  );
-  const unownedJob = getJob(onUnownedAlbum.jobId);
-  assert.equal(unownedJob.albumMbid, unownedAlbumMbid);
-  assert.equal(unownedJob.trackMbid, sharedTrack.mbid);
-  assert.notEqual(unownedJob.id, partialJob.id);
-  assert.notEqual(unownedJob.id, standaloneJobId);
+  // LOCAL PATCH (same-song requests): a song asked for on its own is owned
+  // when any album holds it; only a Library album's own track fills that album.
+  assert.deepEqual(onUnownedAlbum, { alreadyOwned: true, queued: false });
 
   const readOnlyAlbumMbid = "eeeeeeee-eeee-4eee-8eee-000000000103";
   const readOnlyAlbum = libraryStore.upsertLibraryAlbum({
