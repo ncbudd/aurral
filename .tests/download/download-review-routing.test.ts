@@ -199,6 +199,7 @@ test("a cancelled deemix download leaves the file deemix saved in the Library un
 
 beforeEach(() => {
   resetDatabase(db);
+  dbOps.updateSettings({ playlistWorker: { reviewMode: "manual" } });
 });
 
 afterAll(async () => {
