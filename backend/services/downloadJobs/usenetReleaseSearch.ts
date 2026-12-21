@@ -68,8 +68,18 @@ interface UsenetRankOptions {
 
 type PhraseSpan = [start: number, end: number];
 
+// LOCAL PATCH (2026-11-21): never grab music-video releases when looking for
+// audio. hasVideoOnlyTitle covers resolutions and codecs; these name a video
+// file or disc whatever else the title says.
+const VIDEO_RELEASE =
+  /(?:^|[^a-z0-9])(?:xvid|divx|mkv|m2ts|bdrip|brrip|dvd(?:rip|5|9)|mvid|musicvideo)(?:[^a-z0-9]|$)/i;
 function hasAudioCategory(release: UsenetRelease) {
+  if (VIDEO_RELEASE.test(String(release.title || ""))) return false;
+  // LOCAL PATCH: never grab releases over 4 GB (disc images, video, box sets).
+  if (Number(release.size || 0) > 4096 * 1024 * 1024) return false;
   const categories = Array.isArray(release.categories) ? release.categories : [];
+  // LOCAL PATCH: a release also filed under music video is a video.
+  if (categories.some((category) => Number(category) === AUDIO_VIDEO_CATEGORY)) return false;
   if (categories.length === 0) return true;
   return categories.some((category) => {
     const id = Number(category);
