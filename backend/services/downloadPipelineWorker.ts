@@ -1,7 +1,7 @@
 import * as v from "valibot";
 import { asAppError } from "../../lib/errors.ts";
 import { createJobWorker } from "./jobs/worker.ts";
-import { downloadPipelineQueue } from "./jobs/queues.ts";
+import { downloadPipelineQueue, setPersonRequestCheck } from "./jobs/queues.ts";
 import {
   continuePipeline,
   processPipelinePayload,
@@ -76,6 +76,19 @@ export function processPipelineJob(
   );
 }
 
+// Pipeline steps mostly wait on slskd, Prowlarr and the download clients. One step at a time
+// made every step wait behind the slow ones (a Usenet search takes 10 s or more), so a step
+// that was due in a second ran a minute or two late with a hundred jobs queued.
+const DEFAULT_PIPELINE_CONCURRENCY = 4;
+export function pipelineConcurrency(
+  raw: string | undefined = process.env.AURRAL_PIPELINE_CONCURRENCY,
+) {
+  const value = Math.floor(Number(raw));
+  return Number.isFinite(value) && value >= 1 ? Math.min(value, 12) : DEFAULT_PIPELINE_CONCURRENCY;
+}
+
+setPersonRequestCheck((jobId) => downloadTracker.isUserRequest(downloadTracker.getJob(jobId)));
+
 export const runPipelineJob = (payload: PipelineJob) =>
   isPollSweep(payload) ? runPollSweep(payload) : processPipelineJob(payload);
 
@@ -89,6 +102,7 @@ const {
   isRunning: isDownloadPipelineWorkerRunning,
 } = createJobWorker(downloadPipelineQueue, {
   schema: v.union([pollSweepSchema, pipelinePayloadSchema]),
+  concurrency: pipelineConcurrency(),
   shouldRestart: () => isAnyDownloadSourceConfigured() || hasShareDownloads(),
   onStart() {
     if (!isAnyDownloadSourceConfigured() && !hasShareDownloads()) return false;
