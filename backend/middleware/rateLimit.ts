@@ -26,6 +26,11 @@ export function rateLimit({
   }, windowMs).unref();
 
   return createMiddleware<AppEnv>(async (c, next) => {
+    // LOCAL PATCH: exempt LAN / loopback hosts (e.g. Home Assistant + Music Assistant) from the global 5000/15m limiter
+    if (limit >= 1000 && ipaddr.isValid(c.var.clientIp)) {
+      const range = ipaddr.process(c.var.clientIp).range();
+      if (range === "private" || range === "loopback") return next();
+    }
     const now = Date.now();
     const key = clientKey(c.var.clientIp);
     let window = windows.get(key);

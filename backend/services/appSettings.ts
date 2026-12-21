@@ -181,6 +181,7 @@ function normalizeNzbgetPatch(
   nextNzbget.category = String(nextNzbget.category || "aurral").trim() || "aurral";
   nextNzbget.priority = clampedInteger(nextNzbget.priority, 1, 1000, 20);
   nextNzbget.albumPriority = optionalPriority(nextNzbget.albumPriority);
+  nextNzbget.albumShare = optionalPriority(nextNzbget.albumShare);
   nextNzbget.completedPath = trimmedStringOrEmpty(nextNzbget.completedPath);
   integrations.nzbget = nextNzbget;
   return null;
@@ -201,6 +202,7 @@ function normalizeSlskdPatch(
   nextSlskd.enabled = nextSlskd.enabled === true;
   nextSlskd.priority = clampedInteger(nextSlskd.priority, 1, 1000, 10);
   nextSlskd.albumPriority = optionalPriority(nextSlskd.albumPriority);
+  nextSlskd.albumShare = optionalPriority(nextSlskd.albumShare);
   if (slskd.password === undefined && existingSlskd.password !== undefined) {
     nextSlskd.password = existingSlskd.password;
   }
@@ -226,6 +228,7 @@ function normalizeSabnzbdAndTidarrPatch(
     nextSabnzbd.category = String(nextSabnzbd.category || "aurral").trim() || "aurral";
     nextSabnzbd.priority = clampedInteger(nextSabnzbd.priority, 1, 1000, 20);
     nextSabnzbd.albumPriority = optionalPriority(nextSabnzbd.albumPriority);
+    nextSabnzbd.albumShare = optionalPriority(nextSabnzbd.albumShare);
     integrations.sabnzbd = nextSabnzbd;
   }
   const tidarr = asObject(integrations.tidarr);
@@ -238,6 +241,7 @@ function normalizeSabnzbdAndTidarrPatch(
     nextTidarr.enabled = nextTidarr.enabled === true;
     nextTidarr.priority = clampedInteger(nextTidarr.priority, 1, 1000, 20);
     nextTidarr.albumPriority = optionalPriority(nextTidarr.albumPriority);
+    nextTidarr.albumShare = optionalPriority(nextTidarr.albumShare);
     integrations.tidarr = nextTidarr;
   }
   return null;
@@ -258,6 +262,7 @@ function normalizeDeemixPatch(
   nextDeemix.bitrate = [1, 3, 9].includes(bitrate) ? bitrate : 9;
   nextDeemix.priority = clampedInteger(nextDeemix.priority, 1, 1000, 15);
   nextDeemix.albumPriority = optionalPriority(nextDeemix.albumPriority);
+  nextDeemix.albumShare = optionalPriority(nextDeemix.albumShare);
   integrations.deemix = nextDeemix;
   return null;
 }
