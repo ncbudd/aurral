@@ -947,7 +947,11 @@ async function resolveAlbumWithCache(
     }
     return { ok: true as const, resolved: await albums.get(inputs.key) };
   } catch {
-    albums.delete(inputs.key);
+    // LOCAL PATCH (ingest speed): the failed lookup stays in `albums`, so the
+    // album's other files, which arrive one after another, share its failure
+    // instead of each repeating the whole chain of searches and album reads
+    // (about four requests at the provider's one-a-second pace). The map lives
+    // for one slice of the operation, so the next slice asks again.
     return { ok: false as const, reason: "Metadata provider unavailable. Tags unchanged." };
   }
 }

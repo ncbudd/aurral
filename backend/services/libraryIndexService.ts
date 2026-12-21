@@ -32,18 +32,21 @@ import {
 import {
   getAlbumByMbid,
   getCachedAlbumByMbid,
+  isMetadataNotFoundError,
   resolveAlbumByArtistAndTitle,
 } from "./providers/metadataProvider.ts";
 import { selectAlbumRelease } from "./providers/metadataRanking.ts";
 import type { NormalizedAlbum } from "./providers/metadataMappers.ts";
 import { mapWithConcurrency } from "./discovery/helpers.ts";
 import { COMBINED_ARTIST_CREDIT_PATTERN, isVariousArtistsCredit } from "../../lib/artistCredit.ts";
+import { primaryArtistCredit } from "./trackMatching/titleText.ts";
 import { flowPlaylistConfig } from "./playlists/flowPlaylistConfig.ts";
 import { removePlaylistTracksWithoutDownloads } from "./playlists/trackRemoval.ts";
-import { rebuildLibrarySearchIndex } from "./librarySearchIndex.ts";
+import { refreshLibrarySearchIndex } from "./librarySearchIndex.ts";
 import { rebuildLibraryGenreStats } from "./libraryQueryService.ts";
 import type { LibraryScanRequest } from "./libraryScanRequest.ts";
 import { musicbrainzGetArtistNameByMbid } from "./apiClients/index.ts";
+import { musicbrainzFindTrackReleaseGroup } from "./apiClients/musicbrainz.ts";
 import { matchLibraryArtist } from "./artistMatch.ts";
 import { logger } from "./logger.ts";
 import { untrackedLibraryScan, type LibraryScanProgressTracker } from "./libraryScanProgress.ts";
@@ -237,28 +240,76 @@ async function resolveUnmatchedLibraryArtists() {
   return changed;
 }
 
-function holdsMostSongs(album: UntaggedLibraryAlbum, group: NormalizedAlbum) {
+function holdsMostSongs(
+  album: UntaggedLibraryAlbum,
+  artistMbid: string | null,
+  group: NormalizedAlbum,
+) {
   const held = album.files.filter((file) =>
-    isLibraryAlbumReleaseGroup({ artistMbid: album.artistMbid, files: [file] }, group),
+    isLibraryAlbumReleaseGroup({ artistMbid, files: [file] }, group),
   );
   return held.length * 2 >= album.files.length;
 }
 
-// An untagged album of a linked artist takes the release group of its title
-// that holds at least half of its songs, so it lists its tracks like a tagged
-// album.
+// An untagged album of a linked artist (or a resolvable primary/collab artist)
+// takes the release group of its title that holds at least half of its songs,
+// falling back to a recording lookup for single-track albums, so it lists its
+// tracks like a tagged album.
 async function matchUntaggedLibraryAlbums(retry: boolean) {
   let changed = false;
+  const resolvedArtists = new Map<string, { artistMbid: string | null; artistName: string }>();
+
   for (const album of getUntaggedLibraryAlbums({ retry })) {
-    let releaseGroup;
+    let artistMbid = album.artistMbid;
+    let searchArtistName = album.artistName;
+
+    if (!artistMbid) {
+      const cacheKey = `${album.artistName}\0${album.title}`;
+      const cached = resolvedArtists.get(cacheKey);
+      if (cached) {
+        artistMbid = cached.artistMbid;
+        searchArtistName = cached.artistName;
+      } else {
+        try {
+          artistMbid = await matchLibraryArtist(album.artistName, [album.title]);
+          if (!artistMbid) {
+            const primary = primaryArtistCredit(album.artistName);
+            if (primary && primary !== album.artistName) {
+              artistMbid = await matchLibraryArtist(primary, [album.title]);
+              if (artistMbid) searchArtistName = primary;
+            }
+          }
+          resolvedArtists.set(cacheKey, { artistMbid, artistName: searchArtistName });
+        } catch (error) {
+          if (asAppError(error)?.code === "ERR_METADATA_COOLDOWN") continue;
+          logProviderUnavailable(
+            "Stopped matching untagged albums; metadata provider unavailable",
+            error,
+          );
+          break;
+        }
+      }
+    }
+
+    let releaseGroup: string | null;
     try {
       releaseGroup = await resolveAlbumByArtistAndTitle({
-        artistName: album.artistName,
-        artistMbid: album.artistMbid,
+        artistName: searchArtistName,
+        artistMbid: artistMbid ?? undefined,
         albumTitle: album.title,
         releaseYear: album.releaseDate,
-        holds: async (id) =>
-          holdsMostSongs(album, await getAlbumByMbid(id, { withFallbackReleases: true })),
+        holds: async (id) => {
+          try {
+            return holdsMostSongs(
+              album,
+              artistMbid,
+              await getAlbumByMbid(id, { withFallbackReleases: true }),
+            );
+          } catch (error) {
+            if (isMetadataNotFoundError(error)) return false;
+            throw error;
+          }
+        },
       });
     } catch (error) {
       logProviderUnavailable(
@@ -267,6 +318,26 @@ async function matchUntaggedLibraryAlbums(retry: boolean) {
       );
       break;
     }
+
+    if (!releaseGroup && artistMbid && album.files.length === 1 && album.files[0]?.title) {
+      try {
+        releaseGroup = await musicbrainzFindTrackReleaseGroup({
+          artistMbid,
+          trackName: album.files[0].title,
+          albumName: album.title,
+        });
+      } catch (error) {
+        if (asAppError(error)?.code === "ERR_METADATA_COOLDOWN") continue;
+        if (!isMetadataNotFoundError(error)) {
+          logProviderUnavailable(
+            "Stopped matching untagged single-track album via MusicBrainz",
+            error,
+          );
+          continue;
+        }
+      }
+    }
+
     if (!releaseGroup) noteLibraryAlbumLookup(album.id, album.basis);
     else if (assignLibraryAlbumReleaseGroup(album.id, releaseGroup) != null) changed = true;
   }
@@ -629,7 +700,7 @@ async function scanLocalAndFlow(ctx: ResolvedScanContext) {
   return { local, flow, artistsCanonicalized };
 }
 
-function finalizeLibraryDerivedIndexes(
+async function finalizeLibraryDerivedIndexes(
   ctx: ResolvedScanContext,
   state: {
     scanFailed: boolean;
@@ -648,7 +719,9 @@ function finalizeLibraryDerivedIndexes(
     state.flow.changed,
   );
   if (!anyChanged) return;
-  if (state.scanFailed || !ctx.searchState.synced) rebuildLibrarySearchIndex();
+  // LOCAL PATCH (library scan stall): page by page, in short writes,
+  // not one rebuild that held the database for up to 16 seconds.
+  if (state.scanFailed || !ctx.searchState.synced) await refreshLibrarySearchIndex();
   if (!ctx.targeted) rebuildLibraryGenreStats();
 }
 
@@ -696,7 +769,7 @@ export async function scanConfiguredLibrary(options: ConfiguredLibraryScanOption
     state.scanFailed = true;
     throw error;
   } finally {
-    finalizeLibraryDerivedIndexes(ctx, state);
+    await finalizeLibraryDerivedIndexes(ctx, state);
   }
   ctx.progress.step();
   return {
