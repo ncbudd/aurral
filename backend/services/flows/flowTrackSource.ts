@@ -4,6 +4,7 @@ import {
   getDeezerArtist,
   normalizeTitle,
 } from "../apiClients/index.ts";
+import { matchesArtistCredit } from "../apiClients/deezer.ts";
 import * as musicData from "../musicDataSource/index.ts";
 import { getUserDiscovery } from "../discovery/userDiscovery.ts";
 import { userOps } from "../../db/helpers/index.ts";
@@ -27,14 +28,32 @@ import {
   iterateLibraryArtistProjection,
 } from "../libraryQueryService.ts";
 import { getRecentListeningArtists } from "./flowTemplates.ts";
+import { isBlockedByList, loadFlowBlocklist } from "./contentBlocklist.ts";
 import BoundedMap from "../boundedMap.ts";
 import type { NormalizedTrack } from "../providers/metadataMappers.ts";
 import type { getRecentMissingReleases } from "../discovery/recentReleases.ts";
 import { shuffle } from "../../../lib/shuffle.ts";
 import { getAlbumTracksByAlbumMbid, getArtistByMbid } from "../providers/metadataProvider.ts";
 
+const MIN_LED_TOP_TRACKS = 5;
+
+// An artist's top list includes songs where they are only featured ("Outside" by Calvin
+// Harris for Ellie Goulding). A mix entry is credited to this artist, so keep only songs
+// they lead; otherwise the mix fetches and labels the wrong artist's song. Composers are
+// the exception: their top songs are credited to performers (Beethoven's Fifth to the
+// Berliner Philharmoniker), so when only a few led songs remain the whole list is kept.
+// When the artist leads none, Deezer's page is someone else's or a stub: use nothing.
+function songsLedBy(name: string, all: ArtistTopTrack[]) {
+  const led = all.filter(
+    (track) => !track.artistName || matchesArtistCredit(name, track.artistName),
+  );
+  if (led.length >= MIN_LED_TOP_TRACKS) return led;
+  return led.length > 0 ? all : [];
+}
+
 type ArtistTopTrack = {
   name: string;
+  artistName?: string | null;
   albumName: string | null;
   albumMbid?: string | null;
   mbid: string | null;
@@ -281,15 +300,14 @@ export class FlowTrackSource {
     name: string,
     mbid: string | null,
   ): Promise<ArtistTopTrack[]> {
-    const promise = musicData
-      .getArtistTopTracks({ name, mbid }, { limit: 25 })
-      .then((trackList) => {
-        this.artistTopTracksCache.set(cacheKey, {
-          trackList,
-          expiresAt: Date.now() + ARTIST_TOP_TRACKS_CACHE_TTL_MS,
-        });
-        return trackList;
+    const promise = musicData.getArtistTopTracks({ name, mbid }, { limit: 25 }).then((all) => {
+      const trackList = songsLedBy(name, all);
+      this.artistTopTracksCache.set(cacheKey, {
+        trackList,
+        expiresAt: Date.now() + ARTIST_TOP_TRACKS_CACHE_TTL_MS,
       });
+      return trackList;
+    });
     this.artistTopTracksCache.set(cacheKey, { promise });
     try {
       return await promise;
@@ -758,8 +776,11 @@ export class FlowTrackSource {
 
   _selectFromCandidates(candidates: FlowTrackEntry[], count: number, usedArtistKeys: Set<string>) {
     const picked = [];
+    // fork: operator blocklist (AURRAL_FLOW_BLOCKLIST), off when unset
+    const blocklist = loadFlowBlocklist();
     for (const candidate of candidates) {
       if (picked.length >= count) break;
+      if (isBlockedByList(candidate, blocklist)) continue;
       const artistKeys = artistMatchKeys(candidate);
       if (artistKeys.length === 0 || matchesArtistKeys(candidate, usedArtistKeys)) continue;
       artistKeys.forEach((key) => usedArtistKeys.add(key));

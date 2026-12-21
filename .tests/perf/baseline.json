@@ -529,10 +529,16 @@
   },
   "subsonic getSimilarSongs": {
     "queries": {
-      "cold": 29,
-      "warm": 27
+      "cold": 32,
+      "warm": 28
     },
-    "bytes": 44222,
-    "scans": []
+    "bytes": 44217,
+    "scans": [],
+    "calls": {
+      "metadata": {
+        "cold": 1,
+        "warm": 0
+      }
+    }
   }
 }
