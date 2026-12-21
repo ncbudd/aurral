@@ -87,8 +87,10 @@ jobs:
           git config user.name "Ncbudd"
           git config user.email "Ncbudd@users.noreply.github.com"
           git remote add upstream https://github.com/lklynet/aurral.git
-          git fetch --quiet --no-tags upstream main "refs/tags/$TAG:refs/tags/$TAG"
-          ours=$(git rev-list --reverse --no-merges HEAD ^upstream/main)
+          git fetch --quiet --no-tags upstream "+refs/heads/*:refs/remotes/upstream/*" "refs/tags/$TAG:refs/tags/$TAG"
+          # Every upstream branch is left out, not only main: a patch release such as v3.4.1 is cut from a
+          # release branch, and its backports are not our commits.
+          ours=$(git rev-list --reverse --no-merges HEAD --not --remotes=upstream)
           echo "Our commits:"; for c in $ours; do git log -1 --format='  %h %s' "$c"; done
           [ -n "$ours" ] || { echo "::warning::no fork commits left; use the official image"; }
           git checkout --quiet -B build "refs/tags/$TAG"
