@@ -215,3 +215,73 @@ test("a heartbeat that finds the database busy is skipped and the job still fini
   assert.ok(busyBeats >= 2);
   assert.equal(queue.getJob(id)?.state, "done");
 });
+
+test("with concurrency above one a slow job does not hold up the jobs behind it", async () => {
+  const slow = queue.enqueue({ kind: "slow" });
+  const fast = [queue.enqueue({ kind: "fast" }), queue.enqueue({ kind: "fast" })];
+  const release = Promise.withResolvers<void>();
+  const order: string[] = [];
+  const worker = createJobWorker(queue, {
+    schema,
+    concurrency: 2,
+    processJob: async (payload) => {
+      order.push(`start:${payload.kind}`);
+      if (payload.kind === "slow") await release.promise;
+      order.push(`end:${payload.kind}`);
+    },
+  });
+  void worker.start();
+  for (let i = 0; i < 20 && fast.some((id) => queue.getJob(id)?.state !== "done"); i += 1) {
+    await new Promise((resolve) => setImmediate(resolve));
+  }
+  assert.deepEqual(
+    fast.map((id) => queue.getJob(id)?.state),
+    ["done", "done"],
+  );
+  assert.equal(queue.getJob(slow)?.state, "running");
+  release.resolve();
+  await worker.stop();
+  assert.equal(queue.getJob(slow)?.state, "done");
+});
+
+test("at most `concurrency` jobs run at once", async () => {
+  for (let i = 0; i < 6; i += 1) queue.enqueue({ kind: `job-${i}` });
+  let running = 0;
+  let peak = 0;
+  const gate = Promise.withResolvers<void>();
+  const worker = createJobWorker(queue, {
+    schema,
+    concurrency: 3,
+    processJob: async () => {
+      running += 1;
+      peak = Math.max(peak, running);
+      await gate.promise;
+      running -= 1;
+    },
+  });
+  void worker.start();
+  for (let i = 0; i < 20; i += 1) await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(peak, 3);
+  gate.resolve();
+  await worker.stop();
+  assert.equal(peak <= 3, true);
+});
+
+test("without a concurrency option jobs run one at a time", async () => {
+  for (let i = 0; i < 3; i += 1) queue.enqueue({ kind: `job-${i}` });
+  let running = 0;
+  let peak = 0;
+  const worker = createJobWorker(queue, {
+    schema,
+    processJob: async () => {
+      running += 1;
+      peak = Math.max(peak, running);
+      await new Promise((resolve) => setImmediate(resolve));
+      running -= 1;
+    },
+  });
+  void worker.start();
+  for (let i = 0; i < 30; i += 1) await new Promise((resolve) => setImmediate(resolve));
+  await worker.stop();
+  assert.equal(peak, 1);
+});
