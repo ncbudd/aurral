@@ -38,6 +38,7 @@ import {
 import {
   LIBRARY_JOB_TYPE,
   canAccessJobType,
+  canAccessPlaylistType,
   canControlJob,
 } from "../../../services/downloadJobs/jobAccess.ts";
 import {
@@ -45,6 +46,7 @@ import {
   filterJobsForUser,
   requireCollectionAccess,
   requireDownload,
+  requirePlaylistAccess,
 } from "./utils.ts";
 import {
   approveBlockedJob,
@@ -1000,6 +1002,25 @@ export default new Hono<AppEnv>()
     } catch (error) {
       return c.json(
         { error: "Failed to cancel track download", message: asAppError(error)?.message },
+        500,
+      );
+    }
+  })
+  // Shelf calls this when someone presses play on a mix or playlist, so its songs that are still
+  // waiting download first ("auto-grab what I'm listening to").
+  .post("/jobs/prioritize/:playlistId", requirePlaylistAccess, async (c) => {
+    const playlistId = c.req.param("playlistId");
+    if (!canAccessPlaylistType(c.var.user, playlistId)) {
+      return c.json({ error: "Playlist not found" }, 404);
+    }
+    try {
+      const waiting = isDownloadOwnerProcess()
+        ? downloadTracker.prioritizePlaylist(playlistId)
+        : await requestDownloadOwner("prioritizePlaylist", [playlistId]);
+      return c.json({ playlistId, waiting }, 200);
+    } catch (error) {
+      return c.json(
+        { error: "Failed to prioritize playlist", message: asAppError(error)?.message },
         500,
       );
     }

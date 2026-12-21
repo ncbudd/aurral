@@ -1,8 +1,9 @@
+import { readFileSync } from "node:fs";
 import { Hono, type Context } from "hono";
 import * as v from "valibot";
 import { libraryManager } from "../../../services/libraryManager.ts";
 import { cacheFor, noCache } from "../../../middleware/cacheHeaders.ts";
-import { requireAuth, requirePermission } from "../../../middleware/guards.ts";
+import { requireAuth, requirePermission, requireUserAccount } from "../../../middleware/guards.ts";
 import type { AppEnv } from "../../../middleware/requestUser.ts";
 import { validate } from "../../../middleware/validate.ts";
 import { logger } from "../../../services/logger.ts";
@@ -15,12 +16,15 @@ import {
   recordAlbumSearchCompleted,
 } from "../../../services/aurralHistoryService.ts";
 
-type AlbumFailure = { error?: string; statusCode?: number };
+type AlbumFailure = { error?: string; statusCode?: number; retryAfterSeconds?: number };
 
 const sendFailure = <E extends AppEnv>(
   c: Context<E>,
   { error, statusCode, ...details }: AlbumFailure,
-) => c.json({ ...details, error }, isErrorStatus(statusCode) ? statusCode : 500);
+) => {
+  if (details.retryAfterSeconds) c.header("Retry-After", String(details.retryAfterSeconds));
+  return c.json({ ...details, error }, isErrorStatus(statusCode) ? statusCode : 500);
+};
 
 const id = v.union([v.string(), v.number()]);
 
@@ -47,6 +51,24 @@ const editionInput = v.object({ releaseMbid: v.pipe(v.string(), v.regex(UUID_REG
 const monitoredInput = v.object({ monitored: v.optional(v.boolean()) });
 
 const deleteQuery = v.object({ deleteFiles: v.optional(v.string()) });
+
+// PATCH (Hearth 2026-11-30): POST /api/library/vibe {query, size} -> a mix from the library for a phrase
+// ("christmas pop", "classic christmas", "rainy day jazz"), made by the audiomuse-mixer vibe service at the
+// host in VIBE_URL, with the signed-in listener's taste. Read-only: returns song ids, writes nothing.
+// With VIBE_URL unset the mix routes answer 503.
+const VIBE_URL = process.env.VIBE_URL || "";
+// Song ids are "song:<name or id parts, URL-encoded>" and run past 200 characters for long names. A cut id matches
+// no song, so ids get a wider limit than typed text (the engine accepts 1000 too).
+const SONG_ID_MAX = 1000;
+// The mix engine key: the engine writes it into Aurral's data folder (root-only). Sent with every engine call
+// except /vibe; the engine trusts no caller by address (12-02 review).
+const engineKey = (): string => {
+  try {
+    return readFileSync("/config/.mix_engine_key", "utf8").trim();
+  } catch {
+    return "";
+  }
+};
 
 async function resolveAlbumMbidForAdd(
   artistId: string | number,
@@ -81,6 +103,162 @@ function recordAlbumRequestHistory(
 
 export default new Hono<AppEnv>()
   .basePath("/library")
+  .post("/vibe", requireAuth, requireUserAccount, async (c) => {
+    const body = (await c.req.json().catch(() => ({}))) as {
+      query?: unknown;
+      size?: unknown;
+      context?: unknown;
+    };
+    const query = String(body.query ?? "")
+      .trim()
+      .slice(0, 200);
+    const context = String(body.context ?? "")
+      .trim()
+      .slice(0, 200);
+    if (!query) return c.json({ error: "query is required" }, 400);
+    const size = Math.max(10, Math.min(100, Number(body.size) || 50));
+    try {
+      const r = await fetch(VIBE_URL, {
+        method: "POST",
+        // the key lets the engine use this listener's own taste (keyless /vibe callers get the house taste)
+        headers: { "content-type": "application/json", "x-engine-key": engineKey() },
+        body: JSON.stringify({
+          query,
+          size,
+          user_id: Number(c.var.user.id),
+          context: context || undefined,
+        }),
+        signal: AbortSignal.timeout(45000),
+      });
+      const data = (await r.json().catch(() => ({}))) as Record<string, unknown>;
+      if (!r.ok) return c.json({ error: "Mix service failed", status: r.status }, 502);
+      return c.json(
+        { query, count: data.count ?? 0, ids: data.ids ?? [], artists: data.artists ?? "" },
+        200,
+      );
+    } catch {
+      return c.json({ error: "Mix service unavailable" }, 503);
+    }
+  })
+  // PATCH (Hearth 2026-12-02): POST /api/library/vibe/feedback {song, context, action: "hide"|"unhide"}: a thumbs-down
+  // in a mix hides the song from that mix and similar mixes (stored by the mixer, per signed-in listener).
+  .post("/vibe/feedback", requireAuth, requireUserAccount, async (c) => {
+    const body = (await c.req.json().catch(() => ({}))) as {
+      song?: unknown;
+      context?: unknown;
+      action?: unknown;
+    };
+    const song = String(body.song ?? "")
+      .trim()
+      .slice(0, SONG_ID_MAX);
+    if (!song.startsWith("song:")) return c.json({ error: "song is required" }, 400);
+    const action = body.action === "unhide" ? "unhide" : "hide";
+    const context = String(body.context ?? "")
+      .trim()
+      .slice(0, 200);
+    try {
+      const r = await fetch(VIBE_URL.replace(/\/vibe$/, "/feedback"), {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-engine-key": engineKey() },
+        body: JSON.stringify({ song, context, action, user_id: Number(c.var.user.id) }),
+        signal: AbortSignal.timeout(15000),
+      });
+      const data = (await r.json().catch(() => ({}))) as Record<string, unknown>;
+      if (!r.ok) return c.json({ error: "Mix service failed", status: r.status }, 502);
+      return c.json({ ok: true, families: data.families ?? [] }, 200);
+    } catch {
+      return c.json({ error: "Mix service unavailable" }, 503);
+    }
+  })
+  // Hearth mix engine routes for Aurral (2026-12-02). Paste into the mounted routes/library/handlers/albums.ts
+  // chain (right after the /vibe/feedback route) until it moves to its own route file at the next Aurral recreate.
+  // POST /api/library/mix/start    {context, n?, speaker?}                        -> engine POST /v1/start
+  // POST /api/library/mix/next     {session_id?, context?, played_ids?, queue_ids?, n?} -> engine POST /v1/next
+  // POST /api/library/mix/feedback {song, context, event}                         -> engine POST /v1/feedback
+  // GET  /api/library/mix/why?song=&context=                                      -> engine GET /v1/why
+  // The listener is always the signed-in Aurral user (c.var.user.id); a client-supplied user_id is ignored.
+  // Every engine call carries the engine key (engineKey()); the engine trusts no caller by address.
+  .post("/mix/:op{start|next|feedback}", requireAuth, requireUserAccount, async (c) => {
+    const op = c.req.param("op");
+    const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
+    const str = (v: unknown, max = 200) =>
+      typeof v === "string" ? v.trim().slice(0, max) : undefined;
+    const ids = (v: unknown) =>
+      Array.isArray(v)
+        ? v
+            .filter((x) => typeof x === "string")
+            .slice(0, 500)
+            .map((x) => (x as string).slice(0, SONG_ID_MAX))
+        : undefined;
+    const ctx = body.context;
+    const context =
+      typeof ctx === "string"
+        ? str(ctx)
+        : ctx && typeof ctx === "object"
+          ? {
+              kind: str((ctx as Record<string, unknown>).kind, 20),
+              name: str((ctx as Record<string, unknown>).name),
+              query: str((ctx as Record<string, unknown>).query),
+              seed_ids: ids((ctx as Record<string, unknown>).seed_ids)?.slice(0, 50),
+              slot: str((ctx as Record<string, unknown>).slot, 64),
+              queue_id: str((ctx as Record<string, unknown>).queue_id, 64),
+            }
+          : undefined;
+    const payload: Record<string, unknown> = { user_id: Number(c.var.user.id), context };
+    if (op === "start" || op === "next")
+      payload.n = Math.max(1, Math.min(50, Number(body.n) || 25));
+    if (op === "start") payload.speaker = str(body.speaker, 100);
+    if (op === "next") {
+      payload.session_id = str(body.session_id, 64);
+      payload.played_ids = ids(body.played_ids);
+      payload.queue_ids = ids(body.queue_ids);
+    }
+    if (op === "feedback") {
+      const song = str(body.song, SONG_ID_MAX);
+      const event = str(body.event, 20);
+      if (!song?.startsWith("song:") || !event)
+        return c.json({ error: "song and event are required" }, 400);
+      payload.song = song;
+      payload.event = event;
+      const eventId = str(body.event_id, 64);
+      if (eventId) payload.event_id = eventId;
+    }
+    try {
+      const r = await fetch(VIBE_URL.replace(/\/vibe$/, `/v1/${op}`), {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-engine-key": engineKey() },
+        body: JSON.stringify(payload),
+        signal: AbortSignal.timeout(15000),
+      });
+      const data = (await r.json().catch(() => ({}))) as Record<string, unknown>;
+      if (!r.ok) return c.json({ error: "Mix engine failed", status: r.status }, 502);
+      return c.json(data, 200);
+    } catch (err) {
+      const isTimeout =
+        err instanceof Error && (err.name === "TimeoutError" || err.name === "AbortError");
+      return c.json(
+        { error: isTimeout ? "Mix engine timed out" : "Mix engine unavailable" },
+        isTimeout ? 504 : 503,
+      );
+    }
+  })
+  .get("/mix/why", requireAuth, requireUserAccount, async (c) => {
+    const song = (c.req.query("song") ?? "").trim().slice(0, SONG_ID_MAX);
+    const context = (c.req.query("context") ?? "").trim().slice(0, 200);
+    if (!song.startsWith("song:")) return c.json({ error: "song is required" }, 400);
+    const qs = new URLSearchParams({ user_id: String(Number(c.var.user.id)), song, context });
+    try {
+      const r = await fetch(VIBE_URL.replace(/\/vibe$/, `/v1/why?${qs}`), {
+        headers: { "x-engine-key": engineKey() },
+        signal: AbortSignal.timeout(15000),
+      });
+      const data = (await r.json().catch(() => ({}))) as Record<string, unknown>;
+      if (!r.ok) return c.json({ error: "Mix engine failed", status: r.status }, 502);
+      return c.json(data, 200);
+    } catch {
+      return c.json({ error: "Mix engine unavailable" }, 503);
+    }
+  })
   .get("/albums", cacheFor(5), validate("query", listQuery), async (c) => {
     const query = c.req.valid("query");
     try {
