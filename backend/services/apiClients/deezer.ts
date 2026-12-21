@@ -309,7 +309,7 @@ async function findPlayableCopy(track: DeezerTrack) {
   );
 }
 
-const artistNameKey = (value: unknown) => {
+export const artistNameKey = (value: unknown) => {
   const name = String(value || "")
     .normalize("NFKD")
     .replace(/[\u0300-\u036f]/g, "")
