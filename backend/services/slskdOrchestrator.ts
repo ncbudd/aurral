@@ -14,6 +14,7 @@ import {
 } from "./downloadJobs/downloadTracker.ts";
 import {
   buildAlbumSearchTiers,
+  limitSongRequestTiers,
   buildTrackSearchTiers,
   collectBypassQueries,
   compareSoulseekPeers,
@@ -254,6 +255,72 @@ const SOULSEEK_LOGIN_WAIT_LIMIT_MS = 45 * 60 * 1000;
 // next source instead of holding one of Aurral's slskd search slots forever.
 // A search that runs is already bounded by its windows in slskdClient.
 const SLSKD_QUEUED_SEARCH_LIMIT_MS = 15 * 60 * 1000;
+// LOCAL PATCH (stalled-search / logout recovery): pause bulk slskd dispatch with
+// exponential backoff when Soulseek is logged out or queued searches repeatedly stall,
+// preserving capacity for interactive user requests and recovery probes.
+export const SLSKD_BULK_BACKOFF_INITIAL_MS = 2 * 60 * 1000;
+export const SLSKD_BULK_BACKOFF_MAX_MS = 15 * 60 * 1000;
+export const SLSKD_STALL_PAUSE_THRESHOLD = 2;
+
+let slskdBulkPausedUntil = 0;
+let slskdBulkBackoffMs = 0;
+let slskdConsecutiveStalls = 0;
+let slskdBulkPauseReason: string | null = null;
+
+function pauseSlskdBulkDispatch(reason: string, now = Date.now()) {
+  const nextMs = slskdBulkBackoffMs
+    ? Math.min(slskdBulkBackoffMs * 2, SLSKD_BULK_BACKOFF_MAX_MS)
+    : SLSKD_BULK_BACKOFF_INITIAL_MS;
+  slskdBulkBackoffMs = nextMs;
+  slskdBulkPausedUntil = Math.max(slskdBulkPausedUntil, now + nextMs);
+  slskdBulkPauseReason = reason;
+  logger.warn("slskd", "Pausing bulk slskd dispatch to allow recovery", {
+    reason,
+    pauseMinutes: Math.round(nextMs / 60000),
+  });
+}
+
+export function recordSlskdLoggedOut(detail?: string, now = Date.now()) {
+  pauseSlskdBulkDispatch(detail || "soulseek_logged_out", now);
+}
+
+export function recordSlskdQueuedStall(now = Date.now()) {
+  slskdConsecutiveStalls += 1;
+  if (slskdConsecutiveStalls >= SLSKD_STALL_PAUSE_THRESHOLD) {
+    pauseSlskdBulkDispatch(`stalled_queued_searches(${slskdConsecutiveStalls})`, now);
+  }
+}
+
+export function recordSlskdHealthy() {
+  if (slskdBulkPausedUntil > 0 || slskdConsecutiveStalls > 0) {
+    logger.info("slskd", "slskd search recovered; resuming bulk dispatch");
+  }
+  slskdBulkPausedUntil = 0;
+  slskdBulkBackoffMs = 0;
+  slskdConsecutiveStalls = 0;
+  slskdBulkPauseReason = null;
+}
+
+export function isSlskdBulkPaused(now = Date.now()) {
+  return now < slskdBulkPausedUntil;
+}
+
+export function getSlskdBulkBackoffState(now = Date.now()) {
+  return {
+    paused: now < slskdBulkPausedUntil,
+    pausedUntil: slskdBulkPausedUntil,
+    backoffMs: slskdBulkBackoffMs,
+    consecutiveStalls: slskdConsecutiveStalls,
+    reason: slskdBulkPauseReason,
+  };
+}
+
+export function resetSlskdBulkBackoff() {
+  slskdBulkPausedUntil = 0;
+  slskdBulkBackoffMs = 0;
+  slskdConsecutiveStalls = 0;
+  slskdBulkPauseReason = null;
+}
 export const SLSKD_NOT_CONFIGURED_MESSAGE =
   "slskd is not configured. Enable slskd and add its Server URL in Settings → Downloads to enable Soulseek downloads for flows and playlists.";
 
@@ -911,6 +978,7 @@ function waitForSoulseekLogin(
     );
   }
   if (!payload.soulseekLoggedOutSince) {
+    recordSlskdLoggedOut(detail);
     logger.warn("slskd", "Soulseek is not logged in; waiting for slskd to log in", {
       jobId: job.id,
       phase: payload.phase,
@@ -1147,9 +1215,11 @@ async function pollActiveSlskdSearch(params: {
     monitor.queued &&
     Date.now() - monitor.startedAt >= SLSKD_QUEUED_SEARCH_LIMIT_MS
   ) {
+    recordSlskdQueuedStall();
     return buildQueuedSearchTimeoutStep({ payload, activeSearch, activeIndex, ensurePrior });
   }
   if (!result.done) {
+    if (!monitor.queued) recordSlskdHealthy();
     markQueryInFlight(activeSearch.query, activeSearch.id, payload);
     return {
       step: {
@@ -1162,6 +1232,7 @@ async function pollActiveSlskdSearch(params: {
       },
     };
   }
+  recordSlskdHealthy();
   return finishPolledSlskdSearch({
     payload,
     activeSearch,
@@ -1352,13 +1423,24 @@ async function advanceSlskdSearch(
   });
 }
 
+// LOCAL PATCH (song first): a person's single song asks fewer album-style queries.
+function songRequestTiers(
+  job: SlskdJob,
+  resolvedTrack: Parameters<typeof buildTrackSearchTiers>[0],
+) {
+  const tiers = buildTrackSearchTiers(resolvedTrack);
+  return downloadTracker.isDirectRequest(job as never)
+    ? limitSongRequestTiers(tiers, { artistName: resolvedTrack.artistName })
+    : tiers;
+}
+
 async function prepareSlskdSearchContext(payload: SlskdPayload, job: SlskdJob) {
   const release = await attemptRelease(payload, job);
   const resolvedTrack = attemptTrackRequest(job, release, payload.track);
   const albumJobs = payload.albumGrab === true ? albumGrabJobs(payload) : null;
   const tiers = albumJobs
     ? buildAlbumSearchTiers({ ...resolvedTrack, compilation: release?.compilation === true })
-    : buildTrackSearchTiers(resolvedTrack);
+    : songRequestTiers(job, resolvedTrack);
   const queries = payload.searchQueries || tiers.flatMap((tier) => tier.queries);
   const currentTier = payload.upgradeForJobId
     ? downloadTracker.getJob(payload.upgradeForJobId)?.qualityTier

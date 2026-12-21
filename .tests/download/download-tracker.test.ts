@@ -115,19 +115,19 @@ const takeJobs = (tracker: InstanceType<typeof DownloadTracker>, count: number) 
   return taken;
 };
 
-test("owners take turns, so a newer owner is served behind two busy ones", () => {
+test("mixes go first, then the other owners take turns", () => {
   const tracker = new DownloadTracker();
   queueTracks(tracker, "library", 6);
   queueTracks(tracker, "quality-upgrade", 6);
   queueTracks(tracker, "flow-new", 2);
 
   assert.deepEqual(takeJobs(tracker, 7), [
+    "flow-new:0",
+    "flow-new:1",
     "library:0",
     "quality-upgrade:0",
-    "flow-new:0",
     "library:1",
     "quality-upgrade:1",
-    "flow-new:1",
     "library:2",
   ]);
 });
@@ -138,7 +138,7 @@ test("one owner keeps queue order and a retry-tier job waits behind fresh work",
   queueTracks(tracker, "flow-new", 1);
   tracker.setPending(retryId!, "retry later", { asRetryCycle: true });
 
-  assert.deepEqual(takeJobs(tracker, 4), ["library:1", "flow-new:0", "library:2", "library:0"]);
+  assert.deepEqual(takeJobs(tracker, 4), ["flow-new:0", "library:1", "library:2", "library:0"]);
 });
 
 test("a job moved to the front leads its owner's turn", () => {
@@ -147,7 +147,7 @@ test("a job moved to the front leads its owner's turn", () => {
   queueTracks(tracker, "flow-new", 1);
   tracker.queueFirst([ids[2]!]);
 
-  assert.deepEqual(takeJobs(tracker, 3), ["library:2", "flow-new:0", "library:0"]);
+  assert.deepEqual(takeJobs(tracker, 3), ["flow-new:0", "library:2", "library:0"]);
 });
 
 test("one album pipeline reserves sibling jobs before queue handoff", async () => {

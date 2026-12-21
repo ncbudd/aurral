@@ -60,19 +60,38 @@ import { recordTrackJobFailed, recordTrackJobRequeued } from "../aurralHistorySe
 import { recordRequestGroupDownloaded } from "../aurralHistoryRequests.ts";
 import { finalizeQualityUpgradeFailure } from "../qualityUpgradeOutcome.ts";
 import { isUnknownTitle } from "../trackMatching/titleText.ts";
+import { MAX_WORKER_CONCURRENCY, normalizeReviewMode } from "../../db/helpers/settings.ts";
 
 const DEFAULT_CONCURRENCY = 3;
 const SEARCH_SLOT_RECHECK_MS = 2000;
 const RESEARCH_BATCH_SIZE = 500;
 const MIN_CONCURRENCY = 1;
-const MAX_CONCURRENCY = 3;
+// LOCAL PATCH (automatic review): up to 32 tracks at once. The Soulseek
+// search limit is applied when a pipeline step picks its source
+// (slskdSearchLimit in downloadPipeline.ts), so a busy Soulseek does not stop
+// jobs from starting on other sources.
+const MAX_CONCURRENCY = MAX_WORKER_CONCURRENCY;
+// Bulk album requests can keep every slot busy for days, so flow mixes (Discover Weekly, mood
+// mixes) never started. When the normal slots are full, up to this many more open for flow-mix
+// songs only. Static playlists and library requests never use them.
+export const MIX_RESERVED_SLOTS = 2;
+// LOCAL PATCH (person's request): quality upgrades and bulk grabs waiting for a source fill the
+// worker's whole admission ceiling for hours, so a song a person asked for sat pending behind
+// them. When the normal slots are full, a person's requests may run up to this many at once.
+export const REQUEST_RESERVED_SLOTS = 3;
 const JOB_COOLDOWN_MS = 750;
 const REUSE_REPAIR_INTERVAL_MS = 30 * 60 * 1000;
 const WORKER_STOPPED_CODE = "WORKER_STOPPED";
 const PLAYLIST_MUTATION_CODE = "PLAYLIST_MUTATION_IN_PROGRESS";
 const RELEASE_WAIT_REASON = "Waiting for metadata to read the album release";
-const countSearchingPipelineJobsStmt = db.prepare<[string], { count: number }>(`
-  SELECT COUNT(*) AS count FROM jobs
+const countSearchingPipelineJobsStmt = db.prepare<
+  [string],
+  { searching: number; waiting: number }
+>(`
+  SELECT
+    COUNT(*) FILTER (WHERE json_extract(payload, '$.waitingForSourceRoom') IS NOT 1) AS searching,
+    COUNT(*) FILTER (WHERE json_extract(payload, '$.waitingForSourceRoom') IS 1) AS waiting
+  FROM jobs
   WHERE queue = ?
     AND state IN ('pending', 'running')
     AND json_extract(payload, '$.phase') = 'search'
@@ -81,9 +100,25 @@ const countSearchingPipelineJobsStmt = db.prepare<[string], { count: number }>(`
 // The worker hands a job to the pipeline only while fewer jobs than its
 // concurrency are searching, so a large playlist does not start every
 // provider search at once.
-function countSearchingPipelineJobs() {
-  return countSearchingPipelineJobsStmt.get(downloadPipelineQueue.name)?.count ?? 0;
+// LOCAL PATCH (source spread): a step waiting because every source is at its
+// job limit holds no source and searches nothing, so it does not take a
+// search slot. Counting it did: once more steps waited than the worker has
+// slots, no job started at all, not even a song already in the Library.
+// Waiting steps have their own ceiling (four times the concurrency) so the
+// queue cannot grow without end while every source is busy.
+export function countPipelineSearches() {
+  const row = countSearchingPipelineJobsStmt.get(downloadPipelineQueue.name);
+  return { searching: row?.searching ?? 0, waiting: row?.waiting ?? 0 };
 }
+
+const searchingJobId = (payload: { phase?: string; jobId?: unknown } | null | undefined) =>
+  payload?.phase === "search" && typeof payload.jobId === "string" ? payload.jobId : null;
+
+const currentFlowIds = () => new Set(flowPlaylistConfig.getFlows().map((flow) => String(flow.id)));
+const isMixJob = (job: DownloadJob | null | undefined, flowIds: Set<string>) =>
+  Boolean(job) &&
+  !job?.upgradeForJobId &&
+  flowIds.has(String(job?.playlistId || job?.playlistType || ""));
 
 type WorkerSettings = ReturnType<DownloadWorker["getWorkerSettings"]>;
 type CurrentJob = Pick<
@@ -308,6 +343,73 @@ export class DownloadWorker {
     return Math.min(MAX_CONCURRENCY, Math.max(MIN_CONCURRENCY, Math.floor(parsed)));
   }
 
+  _normalSlotsFull(concurrency: number) {
+    if (this.activeCount >= concurrency) return true;
+    const { searching, waiting } = countPipelineSearches();
+    return this.activeCount + searching >= concurrency || waiting >= concurrency * 4;
+  }
+
+  // Mix songs that hold a slot: running in this worker or searching in the pipeline.
+  _countMixJobsInFlight(flowIds: Set<string>) {
+    let busy = 0;
+    for (const id of this.activeJobs.keys()) {
+      if (isMixJob(downloadTracker.getJob(id), flowIds)) busy += 1;
+    }
+    for (const entry of downloadPipelineQueue.list()) {
+      const jobId = searchingJobId(entry.payload);
+      if (!jobId || this.activeJobs.has(jobId)) continue;
+      if (isMixJob(downloadTracker.getJob(jobId), flowIds)) busy += 1;
+    }
+    return busy;
+  }
+
+  // Next flow-mix song for a reserved slot, or null when the reserved slots are taken.
+  _getReservedMixJob() {
+    const flowIds = currentFlowIds();
+    if (flowIds.size === 0 || this._countMixJobsInFlight(flowIds) >= MIX_RESERVED_SLOTS) {
+      return null;
+    }
+    const now = Date.now();
+    return downloadTracker.getNextPendingMatching(
+      (job) =>
+        isMixJob(job, flowIds) &&
+        !this.activeJobs.has(job.id) &&
+        !((this.releaseWaits.get(job.id)?.readyAt ?? 0) > now) &&
+        isPlaylistOwnerActive(job?.playlistId || job?.playlistType),
+      null,
+    );
+  }
+
+  // Requests a person made that hold a slot: running in this worker or searching in the pipeline.
+  _countUserRequestsInFlight() {
+    let busy = 0;
+    const sizes = new Map<string, number>();
+    for (const id of this.activeJobs.keys()) {
+      if (downloadTracker.isUserRequest(downloadTracker.getJob(id), sizes)) busy += 1;
+    }
+    for (const entry of downloadPipelineQueue.list()) {
+      const jobId = searchingJobId(entry.payload);
+      if (!jobId || this.activeJobs.has(jobId)) continue;
+      if (downloadTracker.isUserRequest(downloadTracker.getJob(jobId), sizes)) busy += 1;
+    }
+    return busy;
+  }
+
+  // Next request a person made for a reserved slot, or null when those slots are taken.
+  _getReservedRequestJob() {
+    if (this._countUserRequestsInFlight() >= REQUEST_RESERVED_SLOTS) return null;
+    const now = Date.now();
+    const sizes = new Map<string, number>();
+    return downloadTracker.getNextPendingMatching(
+      (job) =>
+        downloadTracker.isUserRequest(job, sizes) &&
+        !this.activeJobs.has(job.id) &&
+        !((this.releaseWaits.get(job.id)?.readyAt ?? 0) > now) &&
+        isPlaylistOwnerActive(job?.playlistId || job?.playlistType),
+      null,
+    );
+  }
+
   _getNextReadyPendingJob() {
     const now = Date.now();
     return downloadTracker.getNextPendingMatching(
@@ -361,6 +463,7 @@ export class DownloadWorker {
       concurrency: this._normalizeConcurrency(raw.concurrency),
       retryPausedPlaylistIds: this._normalizeRetryPausedPlaylistIds(raw.retryPausedPlaylistIds),
       paused: raw.paused === true,
+      reviewMode: normalizeReviewMode(raw.reviewMode),
     };
   }
 
@@ -373,6 +476,10 @@ export class DownloadWorker {
           : this._normalizeConcurrency(nextSettings.concurrency),
       retryPausedPlaylistIds: this._normalizeRetryPausedPlaylistIds(base.retryPausedPlaylistIds),
       paused: nextSettings.paused ?? base.paused,
+      reviewMode:
+        nextSettings.reviewMode === undefined
+          ? base.reviewMode
+          : normalizeReviewMode(nextSettings.reviewMode),
     };
     dbOps.updateSettings({ playlistWorker: normalized });
     if (base.paused && !normalized.paused) await startWorkerIfPending();
@@ -559,14 +666,14 @@ export class DownloadWorker {
         this._maybeStopWhenIdle();
         return;
       }
-      while (this.activeCount < concurrency) {
-        if (this.activeCount + countSearchingPipelineJobs() >= concurrency) {
-          this._scheduleProcessIn(SEARCH_SLOT_RECHECK_MS);
-          break;
-        }
-        const job = this._getNextReadyPendingJob();
+      while (this.activeCount < concurrency + MIX_RESERVED_SLOTS + REQUEST_RESERVED_SLOTS) {
+        const slotsFull = this._normalSlotsFull(concurrency);
+        const job = slotsFull
+          ? (this._getReservedMixJob() ?? this._getReservedRequestJob())
+          : this._getNextReadyPendingJob();
         if (!job) {
-          this._scheduleReleaseWaits();
+          if (slotsFull) this._scheduleProcessIn(SEARCH_SLOT_RECHECK_MS);
+          else this._scheduleReleaseWaits();
           break;
         }
         this.ownerTurns.set(job.playlistType, ++this.turnCount);
