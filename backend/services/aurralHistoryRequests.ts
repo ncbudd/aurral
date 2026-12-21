@@ -198,13 +198,34 @@ const loadPendingPlaylistImportHistory = (user: RequesterUser | null | undefined
 
 // A release attempt downloads for every track of its album, so a track it
 // holds is active while the attempt is.
-const isPipelineActiveForJob = (jobId: string) =>
-  isQueueActive(
-    downloadPipelineQueue,
-    (payload) =>
-      payload.jobId === jobId ||
-      (Array.isArray(payload.albumGroupJobIds) && payload.albumGroupJobIds.includes(jobId)),
-  );
+// LOCAL PATCH (requests stall): the download jobs the pipeline's waiting and
+// running steps hold, read once per sync instead of reading and parsing every
+// waiting step again for each download that looks stale.
+const readPipelineHeldJobIds = () => {
+  const held = new Set<unknown>();
+  for (const { payload } of downloadPipelineQueue.list()) {
+    if (!payload) continue;
+    if ("jobId" in payload) held.add(payload.jobId);
+    if ("albumGroupJobIds" in payload && Array.isArray(payload.albumGroupJobIds)) {
+      for (const id of payload.albumGroupJobIds) held.add(id);
+    }
+  }
+  return held;
+};
+
+function createPipelineHeldJobs() {
+  let held: Set<unknown> | null = null;
+  return {
+    has(jobId: string) {
+      held ??= readPipelineHeldJobIds();
+      return held.has(jobId);
+    },
+    // Failing a job may change the pipeline's steps, so read them again.
+    reset() {
+      held = null;
+    },
+  };
+}
 
 const buildHistoryJobFromEntry = (entry: AurralHistoryEntry): HistoryJob => {
   const metadata = entry.metadata;
@@ -268,7 +289,10 @@ const isStaleTrackJob = (entry: AurralHistoryEntry, job: TrackedJob) => {
   return anchorTime > 0 && Date.now() - anchorTime >= STALE_TRACK_JOB_MS;
 };
 
-const reconcileTrackHistoryEntry = (entry: AurralHistoryEntry) => {
+const reconcileTrackHistoryEntry = (
+  entry: AurralHistoryEntry,
+  pipelineHeld: ReturnType<typeof createPipelineHeldJobs>,
+) => {
   const jobId = String(entry.metadata?.jobId || "").trim();
   const isBlocked = entry.status === "blocked";
   const fakeJob = buildHistoryJobFromEntry(entry);
@@ -288,10 +312,11 @@ const reconcileTrackHistoryEntry = (entry: AurralHistoryEntry) => {
   }
 
   if (reconcileTerminalOrBlockedJob(entry, job, isBlocked)) return;
-  if (!isStaleTrackJob(entry, job) || isPipelineActiveForJob(jobId)) return;
+  if (!isStaleTrackJob(entry, job) || pipelineHeld.has(jobId)) return;
 
   const message = "Download timed out";
   downloadTracker.setFailed(jobId, message);
+  pipelineHeld.reset();
   recordTrackJobFailed(job, message);
 };
 
@@ -304,8 +329,9 @@ export const syncTrackDownloadHistory = async (
       (entry.status === "processing" || entry.status === "pending" || entry.status === "blocked"),
   );
 
+  const pipelineHeld = createPipelineHeldJobs();
   for (const entry of trackEntries) {
-    reconcileTrackHistoryEntry(entry);
+    reconcileTrackHistoryEntry(entry, pipelineHeld);
   }
 };
 
