@@ -120,6 +120,13 @@ export function resetDatabase(db: Database.Database) {
     db.prepare(`DELETE FROM ${table}`).run();
   }
   db.prepare("UPDATE sound_index SET changes=0,indexed=0").run();
+  // Created by downloadTracker.ts when it loads, so only some test files have it.
+  const hasTrackAttempts = db
+    .prepare(
+      "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'download_track_attempts'",
+    )
+    .get();
+  if (hasTrackAttempts) db.prepare("DELETE FROM download_track_attempts").run();
   db.prepare("INSERT INTO settings (key, value) VALUES ('schemaVersion', ?)").run(
     String(SCHEMA_VERSION),
   );
