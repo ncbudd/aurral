@@ -2,7 +2,7 @@ import * as v from "valibot";
 import { asAppError } from "../../lib/errors.ts";
 import { dbOps } from "../db/helpers/index.ts";
 import { createJobWorker } from "./jobs/worker.ts";
-import { downloadPipelineQueue } from "./jobs/queues.ts";
+import { downloadPipelineQueue, setPersonRequestCheck } from "./jobs/queues.ts";
 import {
   continuePipeline,
   processPipelinePayload,
@@ -76,6 +76,8 @@ export function processPipelineJob(
     processLockedPipelineJob(current, dependencies),
   );
 }
+
+setPersonRequestCheck((jobId) => downloadTracker.isUserRequest(downloadTracker.getJob(jobId)));
 
 export const runPipelineJob = (payload: PipelineJob) =>
   isPollSweep(payload) ? runPollSweep(payload) : processPipelineJob(payload);
