@@ -57,6 +57,9 @@ const deleteQuery = v.object({ deleteFiles: v.optional(v.string()) });
 // host in VIBE_URL, with the signed-in listener's taste. Read-only: returns song ids, writes nothing.
 // With VIBE_URL unset the mix routes answer 503.
 const VIBE_URL = process.env.VIBE_URL || "";
+// Song ids are "song:<name or id parts, URL-encoded>" and run past 200 characters for long names. A cut id matches
+// no song, so ids get a wider limit than typed text (the engine accepts 1000 too).
+const SONG_ID_MAX = 1000;
 // The mix engine key: the engine writes it into Aurral's data folder (root-only). Sent with every engine call
 // except /vibe; the engine trusts no caller by address (12-02 review).
 const engineKey = (): string => {
@@ -116,7 +119,7 @@ export default new Hono<AppEnv>()
     };
     const song = String(body.song ?? "")
       .trim()
-      .slice(0, 200);
+      .slice(0, SONG_ID_MAX);
     if (!song.startsWith("song:")) return c.json({ error: "song is required" }, 400);
     const action = body.action === "unhide" ? "unhide" : "hide";
     const context = String(body.context ?? "")
@@ -154,7 +157,7 @@ export default new Hono<AppEnv>()
         ? v
             .filter((x) => typeof x === "string")
             .slice(0, 500)
-            .map((x) => (x as string).slice(0, 200))
+            .map((x) => (x as string).slice(0, SONG_ID_MAX))
         : undefined;
     const ctx = body.context;
     const context =
@@ -180,7 +183,7 @@ export default new Hono<AppEnv>()
       payload.queue_ids = ids(body.queue_ids);
     }
     if (op === "feedback") {
-      const song = str(body.song);
+      const song = str(body.song, SONG_ID_MAX);
       const event = str(body.event, 20);
       if (!song?.startsWith("song:") || !event)
         return c.json({ error: "song and event are required" }, 400);
@@ -205,7 +208,7 @@ export default new Hono<AppEnv>()
     }
   })
   .get("/mix/why", requireAuth, requireUserAccount, async (c) => {
-    const song = (c.req.query("song") ?? "").trim().slice(0, 200);
+    const song = (c.req.query("song") ?? "").trim().slice(0, SONG_ID_MAX);
     const context = (c.req.query("context") ?? "").trim().slice(0, 200);
     if (!song.startsWith("song:")) return c.json({ error: "song is required" }, 400);
     const qs = new URLSearchParams({ user_id: String(Number(c.var.user.id)), song, context });
