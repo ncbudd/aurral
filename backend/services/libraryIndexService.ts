@@ -222,9 +222,10 @@ function logProviderUnavailable(message: string, error: unknown) {
   });
 }
 
-async function resolveUnmatchedLibraryArtists() {
+async function resolveUnmatchedLibraryArtists(newFilesWait: () => boolean) {
   let changed = false;
   for (const artist of getUnresolvedLibraryArtists()) {
+    if (newFilesWait()) break;
     let mbid;
     try {
       mbid = await matchLibraryArtist(artist.name, artist.albums);
@@ -255,11 +256,12 @@ function holdsMostSongs(
 // takes the release group of its title that holds at least half of its songs,
 // falling back to a recording lookup for single-track albums, so it lists its
 // tracks like a tagged album.
-async function matchUntaggedLibraryAlbums(retry: boolean) {
+async function matchUntaggedLibraryAlbums(retry: boolean, newFilesWait: () => boolean) {
   let changed = false;
   const resolvedArtists = new Map<string, { artistMbid: string | null; artistName: string }>();
 
   for (const album of getUntaggedLibraryAlbums({ retry })) {
+    if (newFilesWait()) break;
     let artistMbid = album.artistMbid;
     let searchArtistName = album.artistName;
 
@@ -382,11 +384,11 @@ function storeAlbumTrackListFromMetadata(
   });
 }
 
-async function completeLibraryTrackLists() {
+async function completeLibraryTrackLists(newFilesWait: () => boolean) {
   let changed = false;
   let unavailable: unknown = null;
   await mapWithConcurrency(getLibraryAlbumsToList(), 4, async (album: LibraryAlbumToList) => {
-    if (unavailable) return;
+    if (unavailable || newFilesWait()) return;
     let metadata: NormalizedAlbum | null = null;
     try {
       const loaded = await loadAlbumTrackListMetadata(album);
@@ -592,12 +594,13 @@ async function runPostScanReconciliation(
   targeted: boolean,
   force: boolean,
   progress: LibraryScanProgressTracker,
+  newFilesWait: () => boolean,
 ) {
-  const artistsResolved = await resolveUnmatchedLibraryArtists();
+  const artistsResolved = await resolveUnmatchedLibraryArtists(newFilesWait);
   progress.step();
-  const albumsMatched = await matchUntaggedLibraryAlbums(force);
+  const albumsMatched = await matchUntaggedLibraryAlbums(force, newFilesWait);
   progress.step();
-  const tracksListed = await completeLibraryTrackLists();
+  const tracksListed = await completeLibraryTrackLists(newFilesWait);
   if (tracksListed) reconcileLibraryAlbums();
   progress.step();
   if (!targeted) {
@@ -620,6 +623,9 @@ type ConfiguredLibraryScanOptions = LibraryScanRequest & {
   // An earlier attempt stopped partway, so its changes may be missing from
   // the search index and genre stats.
   resumed?: boolean;
+  // LOCAL PATCH (new songs first): true once files wait for the next scan. The
+  // slow online matching then stops early, and that scan goes on with it.
+  newFilesWait?: () => boolean;
 };
 
 type ResolvedScanContext = {
@@ -638,6 +644,7 @@ type ResolvedScanContext = {
   libraryExclusion: ReturnType<typeof createLibraryScanExclusion>;
   readOnlyExclusion: ReturnType<typeof createLibraryScanExclusion>;
   searchState: { synced: boolean };
+  newFilesWait: () => boolean;
 };
 
 function buildScanContext(options: ConfiguredLibraryScanOptions): ResolvedScanContext {
@@ -664,6 +671,8 @@ function buildScanContext(options: ConfiguredLibraryScanOptions): ResolvedScanCo
     libraryExclusion: createLibraryScanExclusion("aurral", folders),
     readOnlyExclusion: createLibraryScanExclusion("readonly", folders),
     searchState: { synced: !resumed },
+    // A full rescan looks every album up again, which a later scan would not.
+    newFilesWait: (!options.force && options.newFilesWait) || (() => false),
   };
 }
 
@@ -762,7 +771,7 @@ export async function scanConfiguredLibrary(options: ConfiguredLibraryScanOption
     });
     state.readOnly = readOnlyResult.scan;
     if (readOnlyResult.failed) state.scanFailed = true;
-    if (await runPostScanReconciliation(ctx.targeted, ctx.force, ctx.progress)) {
+    if (await runPostScanReconciliation(ctx.targeted, ctx.force, ctx.progress, ctx.newFilesWait)) {
       state.metadataChanged = true;
     }
   } catch (error) {

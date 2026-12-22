@@ -515,6 +515,13 @@ function recordScanAttemptResume(force: boolean) {
   };
 }
 
+// Whether files arrived while this scan runs: they are only read by the next one.
+export function filesWaitForNextScan(jobId: number) {
+  const registry = getScanRegistry();
+  if (Number(registry.jobId) !== Number(jobId)) return false;
+  return registry.fullRescanPending === true || (registry.changedPaths?.length ?? 0) > 0;
+}
+
 export function beginLibraryScanJob(jobId: number, payload: unknown) {
   const request = readScanRequest(payload);
   return db
@@ -823,6 +830,7 @@ const {
       resumed,
       changedFiles,
       progress,
+      newFilesWait: () => filesWaitForNextScan(job.id),
     });
     const complete = !readOnly.error && !readOnly.rootsMissed;
     if (complete) noteLibraryScanned({ includeReadOnly, changedPaths, startedAt });

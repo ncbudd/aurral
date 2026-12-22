@@ -1724,9 +1724,9 @@ const libraryStarRows = <T extends StarKey>(user: SubsonicUser, rows: T[]) => {
   });
 };
 
-const refreshSubsonicPlaylist = (playlistId: string) => {
+const refreshSubsonicPlaylist = (playlistId: string, linkedJobIds: string[]) => {
   playlistManager.requestPlaylistSync([playlistId]);
-  playlistManager.scheduleScanLibrary();
+  playlistManager.scheduleScanJobFiles(linkedJobIds);
 };
 
 const normalizeStaticPlaylistId = (value: unknown) => {
@@ -1769,7 +1769,7 @@ const replaceSubsonicPlaylistTracks = async (
     return null;
   }
   await releaseLibraryJobs(playlist.id, removedJobIds);
-  refreshSubsonicPlaylist(playlist.id);
+  refreshSubsonicPlaylist(playlist.id, linked.reusedJobIds);
   return updated;
 };
 
