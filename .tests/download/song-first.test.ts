@@ -13,15 +13,25 @@ vi.mock("../../backend/services/providers/metadataProvider.ts", async (importOri
   getAlbumByMbid: async (mbid: string) => groups.get(mbid) ?? null,
 }));
 
-const [state, { db }, tracks, followUps, { libraryManager }, { downloadTracker }] =
-  await setupIsolatedBackend(
-    "song-first",
-    () => import("../../backend/config/db-sqlite.ts"),
-    () => import("../../backend/services/downloadJobs/trackSearchQueries.ts"),
-    () => import("../../backend/services/songFirstAlbum.ts"),
-    () => import("../../backend/services/libraryManager.ts"),
-    () => import("../../backend/services/downloadJobs/downloadTracker.ts"),
-  );
+const [
+  state,
+  { db },
+  tracks,
+  followUps,
+  { libraryManager },
+  { downloadTracker },
+  { requestLibraryTrack },
+  acquisition,
+] = await setupIsolatedBackend(
+  "song-first",
+  () => import("../../backend/config/db-sqlite.ts"),
+  () => import("../../backend/services/downloadJobs/trackSearchQueries.ts"),
+  () => import("../../backend/services/songFirstAlbum.ts"),
+  () => import("../../backend/services/libraryManager.ts"),
+  () => import("../../backend/services/downloadJobs/downloadTracker.ts"),
+  () => import("../../backend/services/libraryTrackRequests.ts"),
+  () => import("../../backend/services/library/acquisition.ts"),
+);
 
 beforeEach(() => {
   groups.clear();
@@ -120,6 +130,7 @@ test("a song on a studio album remembers its album; the album is requested once 
     artistName: "Artist",
     releaseMbid: "release-1",
     cause: { kind: "missing", playlistId: null },
+    followsSongRequest: true,
   });
   // a second completion does not request it again
   await followUps.queueAlbumAfterSong(jobId);
@@ -168,4 +179,90 @@ test("a person's single song is a direct request, so Usenet is ordered last for 
     },
   );
   assert.equal(downloadTracker.isDirectRequest(trackedJob(downloadTracker, id)), true);
+});
+
+test("the album of a requested song may list a new artist, whoever asked; a plain album request without the right may not", async () => {
+  const added: string[] = [];
+  const deps = {
+    getArtist: () => null,
+    addArtist: async (mbid: string) => {
+      added.push(mbid);
+      return { id: "7", artistName: "Artist", mbid } as never;
+    },
+    addAlbum: async () => ({ id: "9", albumName: "Album", jobIds: [], status: "queued" }) as never,
+  };
+  const album = {
+    albumMbid: "album-1",
+    albumName: "Album",
+    artistMbid: "artist-1",
+    artistName: "Artist",
+  };
+  await assert.rejects(
+    () => acquisition.requestAlbumFromSearch(album, deps),
+    /Permission required: addArtist/,
+  );
+  assert.deepEqual(added, []);
+  const result = await acquisition.requestAlbumFromSearch(
+    { ...album, followsSongRequest: true },
+    deps,
+  );
+  assert.equal(result.createdArtist, true);
+  assert.deepEqual(added, ["artist-1"]);
+});
+
+test("an album that fails because the song database is down is asked for again; a refused one is not", async () => {
+  groups.set("album-1", { secondaryTypes: [] });
+  await followUps.rememberAlbumFollowUp("job-down", request);
+  await followUps.rememberAlbumFollowUp("job-conflict", request);
+  vi.useFakeTimers();
+  try {
+    const spy = vi
+      .spyOn(libraryManager, "requestAlbumFromSearch")
+      .mockRejectedValueOnce(Object.assign(new Error("down"), { statusCode: 503 }))
+      .mockResolvedValue({ success: true } as never);
+    await followUps.queueAlbumAfterSong("job-down");
+    assert.equal(spy.mock.calls.length, 1);
+    await vi.advanceTimersByTimeAsync(followUps.FOLLOW_UP_RETRY_MS[0]!);
+    assert.equal(spy.mock.calls.length, 2);
+    await vi.advanceTimersByTimeAsync(followUps.FOLLOW_UP_KEEP_MS);
+    assert.equal(spy.mock.calls.length, 2);
+
+    spy.mockRejectedValue(Object.assign(new Error("conflict"), { statusCode: 409 }));
+    await followUps.queueAlbumAfterSong("job-conflict");
+    await vi.advanceTimersByTimeAsync(followUps.FOLLOW_UP_KEEP_MS);
+    assert.equal(spy.mock.calls.length, 3);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test("a song that something else queued first still brings its album when a person asks for it", async () => {
+  groups.set("album-1", { secondaryTypes: [] });
+  const jobId = createTrackedJob(downloadTracker, request, "library", {
+    requestKind: "track",
+    cause: { kind: "monitoring", playlistId: null },
+  });
+  const result = await requestLibraryTrack(request);
+  assert.ok("alreadyQueued" in result && result.jobId === jobId, JSON.stringify(result));
+  const spy = vi
+    .spyOn(libraryManager, "requestAlbumFromSearch")
+    .mockResolvedValue({ success: true } as never);
+  await followUps.queueAlbumAfterSong(jobId);
+  assert.equal(spy.mock.calls.length, 1);
+});
+
+test("a song that is in already gets its album at once", async () => {
+  groups.set("album-1", { secondaryTypes: [] });
+  const spy = vi
+    .spyOn(libraryManager, "requestAlbumFromSearch")
+    .mockResolvedValue({ success: true } as never);
+  const jobId = createTrackedJob(downloadTracker, request, "library", {
+    requestKind: "track",
+    cause: { kind: "request", playlistId: null },
+  });
+  await followUps.followSongWithAlbum(jobId, request);
+  assert.equal(spy.mock.calls.length, 0);
+  vi.spyOn(downloadTracker, "getJob").mockReturnValue({ status: "done" } as never);
+  await followUps.followSongWithAlbum(jobId, request);
+  assert.equal(spy.mock.calls.length, 1);
 });

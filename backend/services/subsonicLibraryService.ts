@@ -2139,7 +2139,10 @@ const replaceSubsonicPlaylistTracks = async (
     return null;
   }
   await releaseLibraryJobs(playlist.id, removedJobIds);
-  refreshSubsonicPlaylist(playlist.id, linked.reusedJobIds);
+  refreshSubsonicPlaylist(
+    playlist.id,
+    linked.tracks.flatMap((track) => track.canonicalJobId || []),
+  );
   return updated;
 };
 

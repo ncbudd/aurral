@@ -1426,6 +1426,9 @@ export type RequestAlbumFromSearchInput = {
   releaseMbid?: string | null;
   user?: LibraryUser;
   cause?: JobCause;
+  // LOCAL PATCH (song first): the album of a song someone asked for. That request was
+  // allowed already, so it may list a new artist. Set by the server only, never from input.
+  followsSongRequest?: boolean;
 };
 
 type RequestAlbumDeps = {
@@ -1448,6 +1451,7 @@ async function resolveArtistForAlbumRequest(
   artistName: string,
   existingAlbum: MappedLibraryAlbum | null,
   user: LibraryUser,
+  mayAddArtist: boolean,
   deps: RequestAlbumDeps,
 ) {
   const existingArtist = deps.getArtist(artistMbid);
@@ -1459,7 +1463,7 @@ async function resolveArtistForAlbumRequest(
     throwLibraryError(albumConflict(ALBUM_OWNED_BY_DIFFERENT_ARTIST_ERROR));
   }
   if (existingArtist) return { artist: existingArtist, createdArtist: false };
-  if (!hasPermission(user, "addArtist")) {
+  if (!mayAddArtist) {
     throwCodedError("Permission required: addArtist to create the album artist", 403);
   }
   const created = await deps.addArtist(artistMbid, artistName, { user, albumOnly: true });
@@ -1504,6 +1508,7 @@ export async function requestAlbumFromSearch(
     artistName,
     existingAlbum,
     user,
+    input.followsSongRequest === true || hasPermission(user, "addArtist"),
     deps,
   );
   if (!artist.id) throwCodedError("Failed to resolve artist in the library", 503);
