@@ -223,6 +223,14 @@ export class PlaylistManager {
     await removePlaylistsFromPlex(Object.values(readWrittenPlaylistFiles()).map(playlistTitle));
   }
 
+  // LOCAL PATCH (new songs first): only the files a playlist edit linked, not the whole library.
+  scheduleScanJobFiles(jobIds: Iterable<string>) {
+    const changedPaths = [...jobIds].flatMap((id) => downloadTracker.getJob(id)?.finalPath || []);
+    return changedPaths.length
+      ? scheduleLibraryScan({ includeReadOnly: false, changedPaths })
+      : null;
+  }
+
   scheduleScanLibrary(force = false) {
     return scheduleLibraryScan({ force, includeReadOnly: false });
   }
