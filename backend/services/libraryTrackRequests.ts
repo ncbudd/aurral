@@ -21,7 +21,7 @@ import { reuseTrackForPlaylist } from "./downloadJobs/fileReuse.ts";
 import { libraryManager } from "./libraryManager.ts";
 import { isSameSongTitle } from "./trackMatching/titleText.ts";
 import { artistNameKey } from "./apiClients/deezer.ts";
-import { rememberAlbumFollowUp } from "./songFirstAlbum.ts";
+import { followSongWithAlbum } from "./songFirstAlbum.ts";
 
 type SongRequester = Pick<RequestUser, "id" | "username" | "role" | "permissions"> | null;
 
@@ -147,7 +147,10 @@ async function tryMonitorExistingTrack(
   for (const jobId of monitoredTrack.queuedJobIds) {
     recordTrackJobQueued(downloadTracker.getJob(jobId), user);
   }
-  await rememberAlbumFollowUp(monitoredTrack.queuedJobIds[0], track);
+  await followSongWithAlbum(
+    monitoredTrack.queuedJobIds[0] ?? findQueuedLibraryTrackJob(track)?.id,
+    track,
+  );
   return {
     queued: monitoredTrack.queuedJobIds.length > 0,
     jobId: monitoredTrack.queuedJobIds[0] || null,
@@ -170,7 +173,10 @@ async function enqueueNewLibraryTrackJob(
       targetPlaylistType: "library",
       skipHistory: true,
     });
-    if (reuse.reused) return { queued: false, reused: true as const, jobId };
+    if (reuse.reused) {
+      if (cause.kind === "request") await followSongWithAlbum(jobId, track);
+      return { queued: false, reused: true as const, jobId };
+    }
   } catch (error) {
     logger.warn("library", "Track reuse failed; leaving acquisition queued", {
       error: asAppError(error)?.message,
@@ -179,7 +185,7 @@ async function enqueueNewLibraryTrackJob(
 
   downloadTracker.setPending(jobId);
   recordTrackJobQueued(downloadTracker.getJob(jobId), user);
-  if (cause.kind === "request") await rememberAlbumFollowUp(jobId, track);
+  if (cause.kind === "request") await followSongWithAlbum(jobId, track);
   return { queued: true, jobId };
 }
 
@@ -204,10 +210,14 @@ async function reuseOrRecordExistingTrackJob(
   if (existingJob.status === "saved") {
     downloadTracker.setPending(existingJob.id, null, { cause });
     recordTrackJobQueued(downloadTracker.getJob(existingJob.id), user);
-    if (!automatic) await rememberAlbumFollowUp(existingJob.id, track);
+    if (!automatic) await followSongWithAlbum(existingJob.id, track);
     return { queued: true, jobId: existingJob.id };
   }
-  if (!automatic) recordTrackJobQueued(existingJob);
+  if (!automatic) {
+    recordTrackJobQueued(existingJob);
+    // a mix or playlist queued it first; the person who asks now still gets the album
+    await followSongWithAlbum(existingJob.id, track);
+  }
   return { queued: true, jobId: existingJob.id, alreadyQueued: true as const };
 }
 

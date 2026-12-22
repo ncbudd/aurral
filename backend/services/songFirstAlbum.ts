@@ -3,7 +3,7 @@ import { asAppError } from "../../lib/errors.ts";
 import { logger } from "./logger.ts";
 import { libraryManager } from "./libraryManager.ts";
 import { getAlbumByMbid as getMetadataAlbumByMbid } from "./providers/metadataProvider.ts";
-import type { DownloadTrackInput } from "./downloadJobs/downloadTracker.ts";
+import { downloadTracker, type DownloadTrackInput } from "./downloadJobs/downloadTracker.ts";
 
 // LOCAL PATCH (song first): a song a person asks for downloads alone, so it
 // lands as fast as a single search can find it. The rest of its album is
@@ -25,6 +25,8 @@ db.exec(`
 `);
 
 export const FOLLOW_UP_KEEP_MS = 24 * 60 * 60 * 1000;
+// The song database (MusicBrainz) is down now and then: ask again later instead of dropping the album.
+export const FOLLOW_UP_RETRY_MS = [2 * 60 * 1000, 10 * 60 * 1000, 30 * 60 * 1000];
 
 // Only a studio album, EP or single is brought whole: a song credited to a
 // remix EP, a live album or a greatest-hits set stays a single song.
@@ -103,6 +105,17 @@ export async function rememberAlbumFollowUp(
   }
 }
 
+// For a song a person asked for: its album follows once the song is in. A song
+// that is in already (copied from a playlist, or finished meanwhile) has no
+// completion left to wait for, so its album is requested at once.
+export async function followSongWithAlbum(
+  jobId: string | null | undefined,
+  track: DownloadTrackInput,
+) {
+  if (!(await rememberAlbumFollowUp(jobId, track))) return;
+  if (downloadTracker.getJob(jobId)?.status === "done") void queueAlbumAfterSong(jobId);
+}
+
 // Called when a song's job is in the library: requests the rest of its album
 // as low-priority background work, once.
 export async function queueAlbumAfterSong(jobId: string | null | undefined) {
@@ -110,6 +123,10 @@ export async function queueAlbumAfterSong(jobId: string | null | undefined) {
   const row = selectStmt.get(jobId);
   if (!row) return null;
   deleteStmt.run(jobId);
+  return requestFollowUpAlbum(row, 0);
+}
+
+async function requestFollowUpAlbum(row: FollowUpRow, attempt: number) {
   try {
     return await libraryManager.requestAlbumFromSearch({
       albumMbid: row.album_mbid,
@@ -118,11 +135,18 @@ export async function queueAlbumAfterSong(jobId: string | null | undefined) {
       artistName: row.artist_name,
       releaseMbid: row.release_mbid,
       cause: { kind: "missing", playlistId: null },
+      followsSongRequest: true,
     });
   } catch (error) {
+    const statusCode = asAppError(error)?.statusCode ?? 500;
+    const retryMs = statusCode >= 500 ? FOLLOW_UP_RETRY_MS[attempt] : undefined;
+    if (retryMs !== undefined) {
+      setTimeout(() => void requestFollowUpAlbum(row, attempt + 1), retryMs).unref();
+    }
     logger.warn("library", "Album follow-up of a song request failed", {
-      jobId,
+      jobId: row.job_id,
       error: asAppError(error)?.message,
+      retryInMs: retryMs ?? null,
     });
     return null;
   }
