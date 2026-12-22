@@ -45,6 +45,7 @@ const KNOWN_MBID = "55555555-5555-4555-8555-555555555551";
 const OTHER_MBID = "55555555-5555-4555-8555-555555555552";
 const MISSING_MBID = "55555555-5555-4555-8555-555555555553";
 const MATCHED_BY_NAME_MBID = "55555555-5555-4555-8555-555555555554";
+const WAITING_MBID = "55555555-5555-4555-8555-55555555555a";
 const LINKED_MBID = "55555555-5555-4555-8555-555555555555";
 const PICKED_GROUP = "66666666-6666-4666-8666-666666666661";
 const OTHER_GROUP = "66666666-6666-4666-8666-666666666662";
@@ -218,7 +219,9 @@ beforeAll(async () => {
         artists:
           url.searchParams.get("q") === "Wrongly Matched"
             ? [{ id: MATCHED_BY_NAME_MBID, name: "Wrongly Matched" }]
-            : [],
+            : url.searchParams.get("q") === "Waiting Artist"
+              ? [{ id: WAITING_MBID, name: "Waiting Artist" }]
+              : [],
       };
     }
     if (!body) {
@@ -417,6 +420,23 @@ test("removing an MBID never merges two artists that share a name", async () => 
       .get(tagged.album.id)!.artist_id,
     tagged.artist.id,
   );
+});
+
+test("artist matching makes way for new files and goes on in the next scan", async () => {
+  const { artist } = createArtist("Waiting Artist");
+  await indexService.scanConfiguredLibrary({
+    musicRoot,
+    includeReadOnly: false,
+    newFilesWait: () => true,
+  });
+  assert.equal(artistRow(artist.id).mbid, null);
+
+  await indexService.scanConfiguredLibrary({
+    musicRoot,
+    includeReadOnly: false,
+    newFilesWait: () => false,
+  });
+  assert.equal(artistRow(artist.id).mbid, WAITING_MBID);
 });
 
 test("clearing a wrong automatic match keeps the artist unmatched on later scans", async () => {
