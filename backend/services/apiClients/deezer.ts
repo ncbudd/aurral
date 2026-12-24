@@ -703,12 +703,21 @@ export function matchesArtistCredit(expectedArtist: string, candidateArtist: unk
   return Boolean(primary && candidate === primary);
 }
 
+// "Album", "Album (Deluxe Edition)" and "Album - EP" are the same record for a cover.
+const recordKey = (title: unknown) =>
+  normalizeTitle(withoutTrailingEdition(String(title ?? "")).replace(/\s+-\s+(?:EP|Single)$/i, ""));
+
+/**
+ * A cover for an album, or for a song of it. Without the album itself, a song's cover may come from any
+ * record it is on; with `sameAlbum` only from this album, so a "Greatest Hits" never shows another record.
+ */
 export async function findDeezerAlbumCover(
   artistName: string,
   albumTitle: string,
-  trackOption: string | { trackTitle?: string } = {},
+  trackOption: string | { trackTitle?: string; sameAlbum?: boolean } = {},
 ) {
   const trackTitle = typeof trackOption === "string" ? trackOption : trackOption.trackTitle || "";
+  const sameAlbum = typeof trackOption === "string" ? false : Boolean(trackOption.sameAlbum);
   const fullArtist = artistName.trim();
   const searchArtist = primaryArtistCredit(fullArtist) || fullArtist;
   const artistQueries = searchArtist ? [searchArtist] : [];
@@ -779,7 +788,11 @@ export async function findDeezerAlbumCover(
         )
         .find(Boolean);
       if (albumMatchedCover) return albumMatchedCover;
+      const wantedRecord = recordKey(albumTitle);
       const fallbackCover = matchingTracks
+        .filter(
+          (track) => !sameAlbum || (wantedRecord && recordKey(track.album?.title) === wantedRecord),
+        )
         .map(
           (track) => track.album?.cover_xl || track.album?.cover_big || track.album?.cover_medium,
         )
