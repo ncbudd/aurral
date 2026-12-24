@@ -9,6 +9,7 @@ import {
   downloadTracker,
   type DownloadJob,
   findActiveSameSongJob,
+  isTrackAttemptCapped,
   type DownloadTrackInput,
   type JobCause,
 } from "./downloadJobs/downloadTracker.ts";
@@ -113,11 +114,7 @@ export function findQueuedLibraryTrackJob(
   { includeCancelled = true } = {},
 ) {
   const inScope = (job: DownloadJob | null) =>
-    job &&
-    (includeCancelled || job.status !== "cancelled") &&
-    jobMatchesAlbumScope(job, albumMbid, albumName)
-      ? job
-      : null;
+    job && jobMatchesAlbumScope(job, albumMbid, albumName) ? job : null;
   // LOCAL PATCH (requests stall): the artist's working library jobs and the
   // song's first open job, read narrowly instead of every job ever queued
   // (hundreds of thousands after a big grab) twice per song request.
@@ -126,7 +123,12 @@ export function findQueuedLibraryTrackJob(
     .filter((job) => jobMatchesAlbumScope(job, albumMbid, albumName));
   return (
     findActiveSameSongJob(activeJobs, { artistName, trackName, trackMbid, durationMs }) ??
-    inScope(downloadTracker.findOpenLibraryTrackJob({ trackMbid, artistName, trackName }))
+    inScope(
+      downloadTracker.findOpenLibraryTrackJob(
+        { trackMbid, artistName, trackName },
+        { cancelled: includeCancelled },
+      ),
+    )
   );
 }
 
@@ -272,6 +274,8 @@ export async function requestLibraryTrack(
     if (track.trackMbid && libraryTrackStmt.get(track.trackMbid)) {
       return { queued: false, skipped: true as const };
     }
+    // Monitoring stops at the same limit as every other automatic download.
+    if (isTrackAttemptCapped(track)) return { queued: false, skipped: true as const };
   } else {
     const monitored = await tryMonitorExistingTrack(track, options.libraryTrackId ?? null, user);
     if (monitored) return monitored;

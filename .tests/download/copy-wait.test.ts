@@ -15,6 +15,7 @@ const [
   { flowPlaylistConfig },
   { downloadTracker },
   { downloadWorker },
+  { reuseTrackForPlaylist },
 ] = await setupIsolatedBackend(
   "copy-wait",
   () => import("../../backend/config/db-sqlite.ts"),
@@ -22,6 +23,7 @@ const [
   () => import("../../backend/services/playlists/flowPlaylistConfig.ts"),
   () => import("../../backend/services/downloadJobs/downloadTracker.ts"),
   () => import("../../backend/services/downloadJobs/downloadWorker.ts"),
+  () => import("../../backend/services/downloadJobs/fileReuse.ts"),
 );
 const worker = localDownloadWorker(downloadWorker);
 
@@ -76,4 +78,32 @@ test("a mix song waiting for a copy under way is not picked again and again, and
     await worker.updateWorkerSettings({ paused: true });
     await worker.waitForIdle();
   }
+});
+
+test("a mix song waits for a person's request or a running copy, not for one at the back of a bulk grab", async () => {
+  const song = { artistName: "Artist", trackName: "Bulk Song" };
+  const flow = flowPlaylistConfig.createFlow({ name: "Energy Mix", size: 1 });
+  const deferredBy = async () => {
+    const result = await reuseTrackForPlaylist(song, flow.id, {
+      targetPlaylistType: flow.id,
+      skipHistory: true,
+    });
+    return "deferred" in result && result.deferred ? result.sourceJobId : null;
+  };
+  const bulk = downloadTracker.addJob(song, "library", {
+    cause: { kind: "missing", playlistId: null },
+  });
+  assert.ok(bulk);
+  assert.equal(await deferredBy(), null);
+
+  downloadTracker.setDownloading(bulk);
+  assert.equal(await deferredBy(), bulk);
+  downloadTracker.setFailed(bulk, "no source");
+
+  const asked = downloadTracker.addJob(song, "library", {
+    cause: { kind: "request", playlistId: null },
+  });
+  assert.ok(asked);
+  await sleep(2); // queued before the mix asks
+  assert.equal(await deferredBy(), asked);
 });
