@@ -566,37 +566,215 @@ describe("with sign-in required", () => {
     assert.deepEqual(requests, [cover("new-single"), gone, cover("dead-link"), cover("encore")]);
   });
 
-  test("a song's cover stands in for its album only when it comes from that album", async (t) => {
-    const cover = (name: string) => `https://deezer.example/${name}.png`;
-    const requests = stubImageHost(t, blue);
-    const songArtist = { name: "Song Cover Artist" };
-    const libraryArtist = libraryStore.upsertLibraryArtist({
-      identityKey: "song-cover-artist",
-      name: songArtist.name,
+  const deezerCover = (name: string) => `https://deezer.example/${name}.png`;
+  function stubDeezerTracks(
+    artistName: string,
+    tracks: { title: string; album: string; file: string }[],
+    albums: { title: string; file: string }[] = [],
+  ) {
+    const queries: string[] = [];
+    vi.spyOn(http, "get").mockImplementation(async (url, options) => {
+      if (!url.startsWith("https://api.deezer.com/")) return realGet(url, options);
+      const query = String(options?.query?.q);
+      queries.push(query);
+      const wanted = query.match(/track:"([^"]*)"/)?.[1];
+      const data = url.includes("/search/track")
+        ? tracks
+            .filter((track) => track.title === wanted)
+            .map((track, index) => ({
+              id: index + 1,
+              title: track.title,
+              artist: { name: artistName },
+              album: { id: index + 1, title: track.album, cover_xl: deezerCover(track.file) },
+            }))
+        : albums.map((album, index) => ({
+            id: index + 1,
+            title: album.title,
+            artist: { name: artistName },
+            cover_xl: deezerCover(album.file),
+          }));
+      return { status: 200, statusText: "", headers: {}, data: { data } };
     });
-    const onAlbum = async (name: string, deezerTitle: string, file: string) => {
-      vi.spyOn(http, "get").mockImplementation(async (url, options) => {
-        if (!url.startsWith("https://api.deezer.com/")) return realGet(url, options);
-        const data = url.includes("/search/track")
-          ? [
-              {
-                id: 1,
-                title: "0",
-                artist: songArtist,
-                album: { id: 1, title: deezerTitle, cover_xl: cover(file) },
-              },
-            ]
-          : [];
-        return { status: 200, statusText: "", headers: {}, data: { data } };
-      });
-      const album = await albumFixture(name, [null], { artistId: libraryArtist.id });
-      return (await requestCover(album.id)).status;
-    };
+    return queries;
+  }
+  const newArtist = (name: string) =>
+    libraryStore.upsertLibraryArtist({ identityKey: `artist ${name}`, name }).id;
 
-    assert.notEqual(await onAlbum("Best Of The Band", "Another Record", "wrong"), 200);
-    assert.equal(await onAlbum("Night Drive", "Night Drive (Deluxe Edition)", "deluxe"), 200);
-    assert.equal(await onAlbum("Short One", "Short One - EP", "ep"), 200);
-    assert.deepEqual(requests, [cover("deluxe"), cover("ep")]);
+  test("an album nobody has a cover for shows the record one of its songs is on, the closest one first", async (t) => {
+    const requests = stubImageHost(t, blue);
+    const artistId = newArtist("Song Cover Artist");
+    const cover = async (name: string, tracks: Parameters<typeof stubDeezerTracks>[1]) => {
+      stubDeezerTracks("Song Cover Artist", tracks);
+      const album = await albumFixture(name, [null, null], { artistId });
+      assert.equal((await requestCover(album.id)).status, 200, name);
+      return { shown: requests.at(-1), files: await fs.readdir(album.folder) };
+    };
+    const other = { title: "0", album: "Another Record", file: "another" };
+
+    const own = await cover("Night Drive", [
+      other,
+      { title: "0", album: "Night Drive (Deluxe Edition)", file: "deluxe" },
+    ]);
+    assert.equal(own.shown, deezerCover("deluxe"));
+    assert.ok(own.files.includes("cover.jpg"), "the album's own cover is kept in its folder");
+
+    const later = await cover("Short One", [
+      other,
+      { title: "1", album: "Short One - EP", file: "ep" },
+    ]);
+    assert.equal(later.shown, deezerCover("ep"), "the second song knows the album");
+
+    const alike = await cover("Two Drives 30th Anniversary", [
+      other,
+      { title: "0", album: "Two Drives", file: "alike" },
+    ]);
+    assert.equal(alike.shown, deezerCover("alike"));
+
+    const standIn = await cover("Best Of The Band", [other]);
+    assert.equal(standIn.shown, deezerCover("another"));
+    assert.ok(
+      !standIn.files.includes("cover.jpg"),
+      "another record's cover never goes into the folder",
+    );
+  });
+
+  test("an album that is on Deezer under another edition gets that cover", async (t) => {
+    const requests = stubImageHost(t, blue);
+    const artistId = newArtist("Edition Artist");
+    stubDeezerTracks("Edition Artist", [], [{ title: "Budapest (Live)", file: "budapest" }]);
+    const album = await albumFixture("Budapest", [null], { artistId });
+    assert.equal((await requestCover(album.id)).status, 200);
+    assert.deepEqual(requests, [deezerCover("budapest")]);
+    assert.ok(
+      !(await fs.readdir(album.folder)).includes("cover.jpg"),
+      "the live record is another one, so its cover is only shown",
+    );
+  });
+
+  test("Deezer's plain search is asked when its search by artist and album knows nothing", async (t) => {
+    const requests = stubImageHost(t, blue);
+    const queries: string[] = [];
+    vi.spyOn(http, "get").mockImplementation(async (url, options) => {
+      if (!url.startsWith("https://api.deezer.com/")) return realGet(url, options);
+      const query = String(options?.query?.q);
+      queries.push(query);
+      const known = [
+        { artist: "Tribute Band", title: "Aquatic", file: "tribute" },
+        { artist: "Angrier", title: "Aquatic", file: "aquatic" },
+      ];
+      const data = query.includes('"')
+        ? []
+        : known.map((album, index) => ({
+            id: index + 1,
+            title: album.title,
+            artist: { name: album.artist },
+            cover_xl: deezerCover(album.file),
+          }));
+      return { status: 200, statusText: "", headers: {}, data: { data } };
+    });
+    const album = await albumFixture("Aquatic", [null], { artistId: newArtist("Angrier") });
+    assert.equal((await requestCover(album.id)).status, 200);
+    assert.deepEqual(queries, ['artist:"Angrier" album:"Aquatic"', "Angrier Aquatic"]);
+    assert.deepEqual(requests, [deezerCover("aquatic")], "never another artist's record");
+    assert.ok((await fs.readdir(album.folder)).includes("cover.jpg"));
+  });
+
+  test("an album with a messy file name gets the cover of the album it is", async (t) => {
+    const requests = stubImageHost(t, blue);
+    const messy = async (artistName: string, title: string, deezerArtist: string, real: string) => {
+      const file = real.replaceAll(" ", "-");
+      stubDeezerTracks(deezerArtist, [], [{ title: real, file }]);
+      const album = await albumFixture(title, [null], { artistId: newArtist(artistName) });
+      assert.equal((await requestCover(album.id)).status, 200, title);
+      assert.equal(requests.at(-1), deezerCover(file));
+      assert.ok(!(await fs.readdir(album.folder)).includes("cover.jpg"), "a guess stays out of it");
+    };
+    await messy("Extremes (01)", "Three Sides", "Extremes", "Three Sides");
+    await messy("Angrier", "Aquatic CD", "Angrier", "Aquatic");
+    await messy("Six Band", "Six Band Most Known(Explicit)  [3", "Six Band", "Most Known");
+    await messy("Six Band, Guest", "Six Band Most Heard(Explicit)  [3", "Six Band", "Most Heard");
+    await messy("Combi", "Hellish OST", "Combi", "Hellish");
+    await messy("Jo Jack – Look Here", "Jo Jack – Look Here!", "Jo Jack", "Look Here!");
+  });
+
+  test("an artist whose name lost its separator in a file name is still found", async (t) => {
+    stubImageHost(t, blue);
+    const queries = stubDeezerTracks("Kay", [{ title: "0", album: "Hour", file: "hour" }]);
+    const album = await albumFixture("Hour", [null], { artistId: newArtist("Kay_Kim Someone") });
+    assert.equal((await requestCover(album.id)).status, 200);
+    assert.ok(queries.includes('artist:"Kay" track:"0"'), queries.join());
+
+    // The same sign stands for the slash of a name that is one artist.
+    const slashed = stubDeezerTracks("AB/CD", [], [{ title: "Bonfires", file: "bonfires" }]);
+    const whole = await albumFixture("Bonfires", [null], { artistId: newArtist("AB_CD") });
+    assert.equal((await requestCover(whole.id)).status, 200);
+    assert.deepEqual(slashed, ['artist:"AB CD" album:"Bonfires"']);
+  });
+
+  test("a cover under any other name in the folder is used, a photo or a back only as a last resort", async (t) => {
+    const requests = stubImageHost(t, blue);
+    const wide = await sharp({
+      create: { width: 300, height: 200, channels: 3, background: "red" },
+    })
+      .png()
+      .toBuffer();
+    const artistId = newArtist("Folder Artist");
+    const album = async (name: string, files: Record<string, Buffer>) => {
+      const created = await albumFixture(name, [null], { artistId });
+      for (const [file, contents] of Object.entries(files)) {
+        await writeFile(path.join(created.folder, file), contents);
+      }
+      const response = await requestCover(created.id);
+      return { status: response.status, folder: created.folder, body: response.body };
+    };
+    const size = async (body: Buffer) => {
+      const { width, height } = await sharp(body).metadata();
+      return [width, height];
+    };
+    const onDeezer = [{ title: "0", album: "Another Record", file: "another" }];
+
+    stubDeezerTracks("Folder Artist", onDeezer);
+    const release = await album("Release", {
+      "00-artist-release-proof.jpg": wide,
+      "Artist - Release - Back.png": largeBlue,
+      "00-artist-release-web-2023.png": largeRed,
+    });
+    assert.equal(release.status, 200);
+    assert.equal(await isBlue(release.body), false, "the square picture that is no back or photo");
+    assert.deepEqual(requests, [], "found in the folder, so nobody else is asked");
+
+    const photographed = await album("Photographed", { "00-artist-photographed-proof.png": wide });
+    assert.equal(photographed.status, 200);
+    assert.deepEqual(requests, [deezerCover("another")], "a real cover before a photo of the disc");
+
+    stubDeezerTracks("Folder Artist", []);
+    const onlyPhoto = await album("Only Photo", { "00-artist-only-proof.png": wide });
+    assert.equal(onlyPhoto.status, 200);
+    assert.deepEqual(await size(onlyPhoto.body), [300, 200]);
+    assert.deepEqual(
+      (await fs.readdir(onlyPhoto.folder)).sort(),
+      ["000.mp3", "00-artist-only-proof.png"].sort(),
+      "the folder stays as it was",
+    );
+    assert.notEqual((await album("No Picture", {})).status, 200);
+
+    const shared = await albumFixture("Shared Folder", [null], { artistId });
+    const guest = await albumFixture("Shared Folder Guest", [null], { artistId });
+    db.prepare("UPDATE library_media_files SET path = ? WHERE album_id = ?").run(
+      path.join(shared.folder, "guest.mp3"),
+      guest.id,
+    );
+    await writeFile(path.join(shared.folder, "guest.mp3"), audioWithPicture(null));
+    await writeFile(path.join(shared.folder, "someone.png"), largeRed);
+    assert.notEqual((await requestCover(guest.id)).status, 200, "whose picture is it?");
+  });
+
+  test("a picture in a file is read by what it is, not by its label", async () => {
+    const jpeg = await sharp(largeBlue).jpeg().toBuffer();
+    const album = await albumFixture("Wrong Label", [jpeg]); // audioWithPicture says image/png
+    const response = await requestCover(album.id);
+    assert.equal(response.status, 200);
+    assert.equal(await isBlue(response.body), true);
   });
 
   test("a changed album file replaces the cached art", async () => {
