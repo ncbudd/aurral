@@ -1115,6 +1115,16 @@ test("active downloads list in-flight albums, artists, and tracks so buttons sur
       "/library/downloads/active",
     );
     assert.deepEqual(webResponse.body, response.body);
+
+    // Hearth follows a requested album with the short answer: songs left per album, no song list
+    const progress = await callRoute<ActiveDownloadsBody>("/library/downloads/active?only=albums");
+    assert.equal(progress.status, 200);
+    assert.deepEqual(progress.body, {
+      albums: [queuedAlbum.albumMbid],
+      artists: [queuedAlbum.artistMbid],
+      tracks: [],
+      albumLeft: { [queuedAlbum.albumMbid]: 2, "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee": 1 },
+    });
   }
 });
 

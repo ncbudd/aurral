@@ -28,29 +28,43 @@ let activeDownloadsCache: {
     artists: string[];
     tracks: { mbid: string | null; artistName: string; trackName: string }[];
   };
+  albumLeft: Record<string, number>;
 } | null = null;
 
-export function getActiveLibraryDownloads() {
+const getActiveLibraryDownloads = () => readActiveDownloads().payload;
+
+// LOCAL PATCH (album progress): how many songs each album still waits for, without the list of songs (which is
+// megabytes long in a busy hour). Hearth asks for it every few seconds while an album is on its way.
+const getActiveAlbumProgress = () => {
+  const { payload, albumLeft } = readActiveDownloads();
+  return { albums: payload.albums, artists: payload.artists, tracks: [], albumLeft };
+};
+
+function readActiveDownloads() {
   const revision = getDatabaseRevision();
   if (activeDownloadsCache && activeDownloadsCache.revision === revision) {
-    return activeDownloadsCache.payload;
+    return activeDownloadsCache;
   }
   const albums = new Set<string>();
   const artists = new Set<string>();
   const tracks: { mbid: string | null; artistName: string; trackName: string }[] = [];
+  const albumLeft = new Map<string, number>();
   for (const row of downloadTracker.getActiveLibraryRefs()) {
     tracks.push({
       mbid: row.track_mbid || null,
       artistName: row.artist_name,
       trackName: row.track_name,
     });
+    if (row.album_mbid) {
+      albumLeft.set(row.album_mbid, (albumLeft.get(row.album_mbid) ?? 0) + 1);
+    }
     if (!row.request_group_id) continue;
     if (row.album_mbid) albums.add(row.album_mbid);
     if (row.artist_mbid) artists.add(row.artist_mbid);
   }
   const payload = { albums: [...albums], artists: [...artists], tracks };
-  activeDownloadsCache = { revision, payload };
-  return payload;
+  activeDownloadsCache = { revision, payload, albumLeft: Object.fromEntries(albumLeft) };
+  return activeDownloadsCache;
 }
 
 const id = v.union([v.string(), v.number()]);
@@ -264,6 +278,7 @@ export default new Hono<AppEnv>()
   })
   .get("/downloads/active", noCache, (c) => {
     try {
+      if (c.req.query("only") === "albums") return c.json(getActiveAlbumProgress(), 200);
       return c.json(getActiveLibraryDownloads(), 200);
     } catch (error) {
       return c.json(
