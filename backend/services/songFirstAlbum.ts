@@ -69,12 +69,22 @@ export async function albumFollowUpWanted(track: DownloadTrackInput) {
   const artistName = String(track.artistName || "").trim();
   if (!albumMbid || !albumName || !artistMbid || !artistName) return false;
   try {
-    const group = await getMetadataAlbumByMbid(albumMbid);
-    const types = (group?.secondaryTypes || []).map((type: string) => type.toLowerCase());
-    return Boolean(group) && !types.some((type: string) => NOT_WHOLE_ALBUM_TYPES.has(type));
+    return await isWholeAlbum(albumMbid);
   } catch {
-    return false;
+    // The song database did not answer (MusicBrainz often says 503): remember the album anyway and
+    // look again when it is requested. Answering no here lost the album for good.
+    uncheckedAlbums.add(albumMbid);
+    return true;
   }
+}
+
+// Albums remembered while their type could not be read.
+const uncheckedAlbums = new Set<string>();
+
+async function isWholeAlbum(albumMbid: string) {
+  const group = await getMetadataAlbumByMbid(albumMbid);
+  const types = (group?.secondaryTypes || []).map((type: string) => type.toLowerCase());
+  return Boolean(group) && !types.some((type: string) => NOT_WHOLE_ALBUM_TYPES.has(type));
 }
 
 // Remembers that the song of this job brings its album once it is in.
@@ -128,6 +138,11 @@ export async function queueAlbumAfterSong(jobId: string | null | undefined) {
 
 async function requestFollowUpAlbum(row: FollowUpRow, attempt: number) {
   try {
+    if (uncheckedAlbums.has(row.album_mbid)) {
+      const wholeAlbum = await isWholeAlbum(row.album_mbid);
+      uncheckedAlbums.delete(row.album_mbid);
+      if (!wholeAlbum) return null;
+    }
     return await libraryManager.requestAlbumFromSearch({
       albumMbid: row.album_mbid,
       albumName: row.album_name,

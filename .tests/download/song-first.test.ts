@@ -8,9 +8,13 @@ import {
 import { createTrackedJob, trackedJob } from "./fixtures.ts";
 
 const groups = new Map<string, { secondaryTypes: string[] }>();
+const songDatabaseDown = { value: false };
 vi.mock("../../backend/services/providers/metadataProvider.ts", async (importOriginal) => ({
   ...(await importOriginal<Record<string, unknown>>()),
-  getAlbumByMbid: async (mbid: string) => groups.get(mbid) ?? null,
+  getAlbumByMbid: async (mbid: string) => {
+    if (songDatabaseDown.value) throw Object.assign(new Error("busy"), { statusCode: 503 });
+    return groups.get(mbid) ?? null;
+  },
 }));
 
 const [
@@ -35,6 +39,7 @@ const [
 
 beforeEach(() => {
   groups.clear();
+  songDatabaseDown.value = false;
   downloadTracker.clearAll();
   resetDatabase(db);
   db.exec("DELETE FROM song_album_followups");
@@ -265,4 +270,30 @@ test("a song that is in already gets its album at once", async () => {
   vi.spyOn(downloadTracker, "getJob").mockReturnValue({ status: "done" } as never);
   await followUps.followSongWithAlbum(jobId, request);
   assert.equal(spy.mock.calls.length, 1);
+});
+
+test("a song asked for while the song database is busy still brings its album later, but not a live album", async () => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  try {
+    songDatabaseDown.value = true;
+    assert.equal(await followUps.rememberAlbumFollowUp("job-busy", request), true);
+    const live = { ...request, albumMbid: "album-live" };
+    assert.equal(await followUps.rememberAlbumFollowUp("job-live", live), true);
+    const spy = vi
+      .spyOn(libraryManager, "requestAlbumFromSearch")
+      .mockResolvedValue({ success: true } as never);
+    await followUps.queueAlbumAfterSong("job-busy");
+    assert.equal(spy.mock.calls.length, 0);
+
+    songDatabaseDown.value = false;
+    groups.set("album-1", { secondaryTypes: [] });
+    await vi.advanceTimersByTimeAsync(followUps.FOLLOW_UP_RETRY_MS[0]!);
+    assert.equal(spy.mock.calls.length, 1);
+
+    groups.set("album-live", { secondaryTypes: ["Live"] });
+    assert.equal(await followUps.queueAlbumAfterSong("job-live"), null);
+    assert.equal(spy.mock.calls.length, 1);
+  } finally {
+    vi.useRealTimers();
+  }
 });
