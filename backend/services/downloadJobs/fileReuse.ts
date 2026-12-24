@@ -1744,8 +1744,10 @@ function ensureReuseJobId(
 
 /**
  * The download already under way for the same song, if any: a job that is
- * downloading, or one still waiting that was queued before this one. Only
- * earlier jobs count, so two waiting mixes never wait on each other.
+ * downloading, or one queued before this one that goes ahead of bulk work (a
+ * person's request or another mix). A song at the back of a bulk grab can sit
+ * there for days, so a mix never waits for that. Only earlier jobs count, so
+ * two waiting mixes never wait on each other.
  */
 function findEarlierActiveCopy(
   track: DownloadTrackInput,
@@ -1763,11 +1765,14 @@ function findEarlierActiveCopy(
     const created = Number(job.createdAt ?? 0);
     return created !== selfCreated ? created < selfCreated : String(job.id) < selfId;
   };
+  const goesSoon = (job: DownloadJob) =>
+    isFlowPlaylistType(job.playlistType) || downloadTracker.isUserRequest(job);
   return (
-    sortReusableJobs([
-      ...downloadTracker.getByStatus("downloading"),
-      ...downloadTracker.getByStatus("pending").filter(isEarlier),
-    ]).find(
+    sortReusableJobs(
+      downloadTracker
+        .getUnfinishedJobsByArtist(track.artistName)
+        .filter((job) => job.status === "downloading" || (isEarlier(job) && goesSoon(job))),
+    ).find(
       (job) =>
         !excluded.has(String(job.id || "")) &&
         String(job.id || "") !== selfId &&

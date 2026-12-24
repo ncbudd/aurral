@@ -6,6 +6,7 @@ import {
   downloadTracker,
   type DownloadJob,
   findActiveSameSongJob,
+  isTrackAttemptCapped,
   type DownloadTrackInput,
   type JobCause,
 } from "./downloadJobs/downloadTracker.ts";
@@ -78,10 +79,11 @@ export function findQueuedLibraryTrackJob({
   albumMbid = null,
   albumName = null,
   durationMs = null,
+  cancelled = true,
 }: Pick<
   DownloadTrackInput,
   "artistName" | "trackName" | "trackMbid" | "albumMbid" | "albumName" | "durationMs"
->) {
+> & { cancelled?: boolean }) {
   const inScope = (job: DownloadJob | null) =>
     job && jobMatchesAlbumScope(job, albumMbid, albumName) ? job : null;
   // LOCAL PATCH (requests stall): the artist's working library jobs and the
@@ -92,7 +94,9 @@ export function findQueuedLibraryTrackJob({
     .filter((job) => jobMatchesAlbumScope(job, albumMbid, albumName));
   return (
     findActiveSameSongJob(activeJobs, { artistName, trackName, trackMbid, durationMs }) ??
-    inScope(downloadTracker.findOpenLibraryTrackJob({ trackMbid, artistName, trackName }))
+    inScope(
+      downloadTracker.findOpenLibraryTrackJob({ trackMbid, artistName, trackName }, { cancelled }),
+    )
   );
 }
 
@@ -171,7 +175,8 @@ async function reuseOrRecordExistingTrackJob(
           trackMbid: track.trackMbid,
           durationMs: track.durationMs,
         }
-      : track,
+      : // Asking again for a song whose download was cancelled starts a new one.
+        { ...track, cancelled: false },
   );
   if (!existingJob) return null;
   if (existingJob.status === "saved") {
@@ -236,6 +241,8 @@ export async function requestLibraryTrack(
     if (track.trackMbid && libraryTrackStmt.get(track.trackMbid)) {
       return { queued: false, skipped: true as const };
     }
+    // Monitoring stops at the same limit as every other automatic download.
+    if (isTrackAttemptCapped(track)) return { queued: false, skipped: true as const };
   } else {
     const monitored = await tryMonitorExistingTrack(track, options.libraryTrackId ?? null, user);
     if (monitored) return monitored;

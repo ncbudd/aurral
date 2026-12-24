@@ -640,6 +640,11 @@ const liveActiveArtistJobsStmt = db.prepare<[string], DownloadJobsRow>(
      AND aurral_name_key(artist_name) = ?
    ORDER BY created_at ASC, rowid ASC`,
 );
+const unfinishedArtistJobsStmt = db.prepare<[string], DownloadJobsRow>(
+  `SELECT * FROM ${JOBS_TABLE}
+   WHERE status IN ('pending', 'downloading') AND aurral_name_key(artist_name) = ?
+   ORDER BY created_at ASC, rowid ASC`,
+);
 const liveAlbumNameJobsStmt = db.prepare<[string, string], DownloadJobsRow>(
   `SELECT * FROM ${JOBS_TABLE}
    WHERE ${LIBRARY_JOB_SQL}
@@ -653,6 +658,7 @@ db.function("aurral_locale_lower", { deterministic: true }, localeLower);
 const OPEN_TRACK_STATUSES = JOB_STATUSES.filter(
   (status) => status !== "done" && status !== "failed",
 );
+const LIVE_TRACK_STATUSES = OPEN_TRACK_STATUSES.filter((status) => status !== "cancelled");
 type OpenTrackQuery = { statuses: string; mbid: string; artist: string; track: string };
 const liveOpenLibraryTrackJobStmt = db.prepare<[OpenTrackQuery], DownloadJobsRow>(
   `SELECT * FROM ${JOBS_TABLE}
@@ -666,8 +672,11 @@ const liveOpenLibraryTrackJobStmt = db.prepare<[OpenTrackQuery], DownloadJobsRow
    LIMIT 1`,
 );
 type OpenTrackInput = { trackMbid?: unknown; artistName?: unknown; trackName?: unknown };
-const openTrackQuery = ({ trackMbid, artistName, trackName }: OpenTrackInput): OpenTrackQuery => ({
-  statuses: JSON.stringify(OPEN_TRACK_STATUSES),
+const openTrackQuery = (
+  { trackMbid, artistName, trackName }: OpenTrackInput,
+  statuses: readonly string[],
+): OpenTrackQuery => ({
+  statuses: JSON.stringify(statuses),
   mbid: trackMbid ? String(trackMbid) : "",
   artist: localeLower(artistName),
   track: localeLower(trackName),
@@ -2938,6 +2947,12 @@ export class DownloadTracker {
     return key ? this._toJobs(liveActiveArtistJobsStmt.all(key)) : [];
   }
 
+  // Every pending or downloading job for this artist, whichever list owns it.
+  getUnfinishedJobsByArtist(artistName: string | null | undefined) {
+    const key = attemptKeyPart(artistName);
+    return key ? this._toJobs(unfinishedArtistJobsStmt.all(key)) : [];
+  }
+
   // LOCAL PATCH (request stall): the library jobs naming this album and one
   // of these artists, whatever album ID they carry.
   getLibraryJobsNamingAlbum(albumName: string | null | undefined, artistNames: unknown[]) {
@@ -2950,9 +2965,11 @@ export class DownloadTracker {
 
   // LOCAL PATCH (requests stall): the first library job of this song that is
   // not done or failed, by recording ID when one is given, else by artist and
-  // title in lower case.
-  findOpenLibraryTrackJob(track: OpenTrackInput) {
-    const row = liveOpenLibraryTrackJobStmt.get(openTrackQuery(track));
+  // title in lower case. [cancelled]: false leaves out jobs someone cancelled,
+  // which will never deliver the song.
+  findOpenLibraryTrackJob(track: OpenTrackInput, { cancelled = true } = {}) {
+    const statuses = cancelled ? OPEN_TRACK_STATUSES : LIVE_TRACK_STATUSES;
+    const row = liveOpenLibraryTrackJobStmt.get(openTrackQuery(track, statuses));
     return row ? this._toJob(row) : null;
   }
 

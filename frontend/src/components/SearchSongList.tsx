@@ -20,6 +20,7 @@ import {
   getTrackArtistLink,
   type SearchItem,
 } from "../utils/searchNavigation";
+import { isSameSearchSong } from "../utils/sameSong.ts";
 import { trackDownloadActionLabel } from "../utils/trackDownloadLabel.ts";
 import { formatDuration } from "../pages/library/libraryShared.tsx";
 import { searchTrackPayload } from "../pages/searchPageUtils.ts";
@@ -102,31 +103,15 @@ type SongPlayback = ReturnType<typeof useSongPlayback>;
 // library downloads it, waits for the file, then starts playing it.
 const DOWNLOAD_PLAY_POLL_MS = 5_000;
 const DOWNLOAD_PLAY_TIMEOUT_MS = 5 * 60_000;
-const normalizeName = (value: unknown) =>
-  String(value ?? "")
-    .toLowerCase()
-    .normalize("NFKD")
-    .replace(/[\u0300-\u036f]/g, "")
-    .replace(/\(.*?\)|\[.*?\]/g, " ")
-    .replace(/[^a-z0-9]+/g, " ")
-    .trim();
 
 async function findPlayableLibraryTrack(song: SearchItem) {
-  const title = normalizeName(song.title);
-  const artist = normalizeName(song.artistName);
-  if (!title) return null;
   const result = await queryClient.fetchQuery({
     ...librarySearchQuery(`${song.artistName || ""} ${song.title || ""}`.trim(), 20),
     staleTime: 0,
   });
   return (
     result.tracks.find((track) => {
-      if (!track.streamPath) return false;
-      const t = normalizeName(track.title);
-      const a = normalizeName(track.artistName);
-      const titleOk = t === title || t.startsWith(title) || title.startsWith(t);
-      const artistOk = !artist || !a || a.includes(artist) || artist.includes(a);
-      return titleOk && artistOk;
+      return Boolean(track.streamPath) && isSameSearchSong(song, track);
     }) || null
   );
 }
