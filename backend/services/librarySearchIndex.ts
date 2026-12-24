@@ -358,9 +358,7 @@ function prepareRefresh() {
       `DELETE FROM library_search_documents WHERE entity_kind NOT IN (${SEARCH_KIND_LIST})`,
     ),
     startRefresh: db.prepare<[string]>("UPDATE settings SET value = 'refreshing' WHERE key = ?"),
-    endRefresh: db.prepare<[string]>(
-      "DELETE FROM settings WHERE key = ? AND value = 'refreshing'",
-    ),
+    endRefresh: db.prepare<[string]>("DELETE FROM settings WHERE key = ? AND value = 'refreshing'"),
   };
   return refreshStatements;
 }

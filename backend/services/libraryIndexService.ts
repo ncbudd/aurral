@@ -774,10 +774,7 @@ function hasScanChanges(ctx: ResolvedScanContext, state: ScanDerivedState) {
   );
 }
 
-async function finalizeLibraryDerivedIndexes(
-  ctx: ResolvedScanContext,
-  state: ScanDerivedState,
-) {
+async function finalizeLibraryDerivedIndexes(ctx: ResolvedScanContext, state: ScanDerivedState) {
   const anyChanged = hasScanChanges(ctx, state);
   const searchIndexDirty = isLibrarySearchIndexDirty();
   if (!anyChanged && !searchIndexDirty) return;

@@ -374,11 +374,13 @@ test("preserves name-based ID escapes when repairing double encoding", async () 
 test("limits Subsonic requests per account, so accounts behind one client address do not share a budget", async () => {
   userOps.createUser("carol", hashPassword("carol-password"), "user");
   userOps.createUser("dave", hashPassword("dave-password"), "user");
+  // LOCAL PATCH: addresses in the home network have no limit, so these come from outside.
+  const headers = { "x-forwarded-for": "203.0.113.7" };
   const send = async (u: string, p: string, count: number) => {
     const statuses: number[] = [];
     for (let sent = 0; sent < count; sent += 100) {
       const batch = Array.from({ length: Math.min(100, count - sent) }, async () => {
-        const response = await fetch(subsonicUrl("ping", { u, p }));
+        const response = await fetch(subsonicUrl("ping", { u, p }), { headers });
         await response.arrayBuffer();
         return response.status;
       });
@@ -393,5 +395,5 @@ test("limits Subsonic requests per account, so accounts behind one client addres
 
   const carolAgain = await send("carol", "carol-password", 2100);
   assert.equal(carolAgain.at(-1), 429);
-  assert.equal((await request("ping", { u: "dave", p: "dave-password" })).response.status, 200);
+  assert.equal((await send("dave", "dave-password", 1)).at(0), 200);
 }, 120_000);
