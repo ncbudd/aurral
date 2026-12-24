@@ -876,6 +876,44 @@ for (const phase of ["search", "download"]) {
   });
 }
 
+for (const isRequest of [true, false]) {
+  test(`a ${isRequest ? "person's request" : "mix song"} outlasts a long Soulseek outage when no other source is left`, async (t) => {
+    const soulseek = await startSoulseek(t);
+    const settings = dbOps.getSettings();
+    dbOps.updateSettings({
+      ...settings,
+      integrations: { ...settings.integrations, deemix: { enabled: false } },
+    });
+    vi.spyOn(downloadTracker, "isUserRequest").mockReturnValue(isRequest);
+    const jobId = createTrackedJob(
+      downloadTracker,
+      {
+        artistName: "Waiting Band",
+        trackName: "Song",
+        albumName: "Waiting Album",
+        durationMs: 200000,
+      },
+      "library",
+    );
+    const heldAt = Date.now();
+    let next = await processPipelinePayload({ phase: "search", source: "slskd", jobId });
+    while (Date.now() - heldAt < 75 * 60 * 1000) {
+      assert.equal(next?.source, "slskd");
+      assert.ok(next?.delaySeconds);
+      vi.advanceTimersByTime(next.delaySeconds * 1000);
+      next = await processPipelinePayload(next);
+    }
+    assert.equal(trackedJob(downloadTracker, jobId).status, "downloading");
+    assert.equal(soulseek.searches.length, 0);
+
+    soulseek.loggedIn = true;
+    assert.ok(next?.delaySeconds);
+    vi.advanceTimersByTime(next.delaySeconds * 1000);
+    await processPipelinePayload(next);
+    assert.equal(soulseek.searches.length, 1);
+  });
+}
+
 test("Soulseek reports closest found length vs expected length when results are rejected only for duration (#2322)", async (t) => {
   const settings = dbOps.getSettings();
   dbOps.updateSettings({

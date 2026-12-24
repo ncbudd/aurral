@@ -261,6 +261,13 @@ function eligiblePipelineSources(payload: PipelinePayload) {
   ];
 }
 
+// Whether another source can still take this step's work after its current one.
+function hasSourceAfter(payload: PipelinePayload) {
+  if (payload.manualSelection === true) return false;
+  const tried = new Set([...(payload.triedSources ?? []), payload.source || "slskd"]);
+  return eligiblePipelineSources(payload).some((source) => !tried.has(source.id));
+}
+
 export function buildNextSourcePayload(
   payload: PipelinePayload,
   failedSource: string | null = null,
@@ -944,7 +951,7 @@ async function dispatchAssignedPipelineSource(
     const job = downloadTracker.getJob(payload.jobId);
     return job ? failOrTryNextSource(payload, job, SLSKD_NOT_CONFIGURED_MESSAGE) : null;
   }
-  return processSlskdPipelinePayload(payload, { failOrTryNextSource });
+  return processSlskdPipelinePayload(payload, { failOrTryNextSource, hasSourceAfter });
 }
 
 async function processSpecialSourcePayload(
