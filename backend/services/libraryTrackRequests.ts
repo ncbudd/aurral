@@ -28,11 +28,13 @@ type SongRequester = Pick<RequestUser, "id" | "username" | "role" | "permissions
 
 // LOCAL PATCH (same-song requests): the Library has the song when a file of
 // the artist carries the same title with or without a decoration such as
-// "(Spider-Man: Into the Spider-Verse)".
+// "(Spider-Man: Into the Spider-Verse)". A Flow's copy goes when the Flow rotates and
+// a friend's copy is not ours, so neither counts.
 const ownedTitlesStmt = db.prepare<[string], { title: string; artistName: string | null }>(`
   SELECT track.title AS title, COALESCE(track.artist_name, artist.name) AS artistName
   FROM library_tracks AS track
   JOIN library_media_files AS media ON media.track_id = track.id AND media.available = 1
+    AND media.source IN ('aurral', 'readonly')
   LEFT JOIN library_albums AS album ON album.id = media.album_id
   LEFT JOIN library_artists AS artist ON artist.id = album.artist_id
   WHERE track.title LIKE ?

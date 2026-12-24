@@ -299,3 +299,36 @@ test("full scans with small changes sync search incrementally and keep FTS trigg
   );
   assert.equal(getLibraryPage({ kind: "tracks", query: "After Full Scan", pageSize: 10 }).total, 1);
 });
+
+test("a paged refresh clears the out-of-date mark, but not one made while it ran", async () => {
+  for (let index = 0; index < 3; index += 1) {
+    libraryStore.upsertLibraryArtist({
+      identityKey: `search-refresh:${index}`,
+      name: `Refresh Artist ${index}`,
+      syncSearch: false,
+    });
+  }
+  const indexed = () =>
+    db
+      .prepare<[], { count: number }>(
+        `SELECT COUNT(*) AS count FROM library_search_documents
+         WHERE entity_kind = 'artist' AND title LIKE 'Refresh Artist %'`,
+      )
+      .get()!.count;
+
+  searchIndex.markLibrarySearchIndexDirty();
+  const refresh = searchIndex.refreshLibrarySearchIndex({ pageSize: 1 });
+  // Out of date until every page is done.
+  assert.equal(searchIndex.isLibrarySearchIndexDirty(), true);
+  await refresh;
+  assert.equal(searchIndex.isLibrarySearchIndexDirty(), false);
+  assert.equal(indexed(), 3);
+
+  searchIndex.markLibrarySearchIndexDirty();
+  const second = searchIndex.refreshLibrarySearchIndex({ pageSize: 1 });
+  searchIndex.markLibrarySearchIndexDirty();
+  await second;
+  assert.equal(searchIndex.isLibrarySearchIndexDirty(), true);
+  await searchIndex.refreshLibrarySearchIndex();
+  assert.equal(searchIndex.isLibrarySearchIndexDirty(), false);
+});
