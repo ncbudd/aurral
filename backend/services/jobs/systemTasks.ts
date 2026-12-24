@@ -119,6 +119,9 @@ const SYSTEM_TASKS = {
       const { stopOrphanedSlskdSearches } =
         await import("../downloadJobs/downloadCancellationService.ts");
       await stopOrphanedSlskdSearches();
+      // LOCAL PATCH (song first): albums that were waiting for another try when Aurral stopped.
+      const { resumeAlbumFollowUps } = await import("../songFirstAlbum.ts");
+      await resumeAlbumFollowUps();
     },
   },
   "playlist-startup-publish": {

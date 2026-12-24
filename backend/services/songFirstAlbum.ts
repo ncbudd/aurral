@@ -49,6 +49,7 @@ type FollowUpRow = {
   artist_mbid: string;
   artist_name: string;
   release_mbid: string | null;
+  created_at: number;
 };
 
 const insertStmt = db.prepare(
@@ -59,6 +60,7 @@ const insertStmt = db.prepare(
 const selectStmt = db.prepare<[string], FollowUpRow>(
   "SELECT * FROM song_album_followups WHERE job_id = ?",
 );
+const selectAllStmt = db.prepare<[], FollowUpRow>("SELECT * FROM song_album_followups");
 const deleteStmt = db.prepare("DELETE FROM song_album_followups WHERE job_id = ?");
 const pruneStmt = db.prepare("DELETE FROM song_album_followups WHERE created_at < ?");
 
@@ -73,13 +75,9 @@ export async function albumFollowUpWanted(track: DownloadTrackInput) {
   } catch {
     // The song database did not answer (MusicBrainz often says 503): remember the album anyway and
     // look again when it is requested. Answering no here lost the album for good.
-    uncheckedAlbums.add(albumMbid);
     return true;
   }
 }
-
-// Albums remembered while their type could not be read.
-const uncheckedAlbums = new Set<string>();
 
 async function isWholeAlbum(albumMbid: string) {
   const group = await getMetadataAlbumByMbid(albumMbid);
@@ -130,19 +128,28 @@ export async function followSongWithAlbum(
 // as low-priority background work, once.
 export async function queueAlbumAfterSong(jobId: string | null | undefined) {
   if (!jobId) return null;
+  return claimFollowUp(jobId, 0);
+}
+
+// After a restart: albums whose song came in but which were still waiting to be asked for again.
+export async function resumeAlbumFollowUps() {
+  pruneStmt.run(Date.now() - FOLLOW_UP_KEEP_MS);
+  for (const { job_id: jobId } of selectAllStmt.all()) {
+    if (downloadTracker.getJob(jobId)?.status === "done") await claimFollowUp(jobId, 0);
+  }
+}
+
+// Whoever deletes the row does the work: the song may finish in another process than the one that remembered it.
+async function claimFollowUp(jobId: string, attempt: number) {
   const row = selectStmt.get(jobId);
-  if (!row) return null;
-  deleteStmt.run(jobId);
-  return requestFollowUpAlbum(row, 0);
+  if (!row || deleteStmt.run(jobId).changes === 0) return null;
+  return requestFollowUpAlbum(row, attempt);
 }
 
 async function requestFollowUpAlbum(row: FollowUpRow, attempt: number) {
   try {
-    if (uncheckedAlbums.has(row.album_mbid)) {
-      const wholeAlbum = await isWholeAlbum(row.album_mbid);
-      uncheckedAlbums.delete(row.album_mbid);
-      if (!wholeAlbum) return null;
-    }
+    // Looked at again here: it may have been remembered while the song database did not answer.
+    if (!(await isWholeAlbum(row.album_mbid))) return null;
     return await libraryManager.requestAlbumFromSearch({
       albumMbid: row.album_mbid,
       albumName: row.album_name,
@@ -156,7 +163,17 @@ async function requestFollowUpAlbum(row: FollowUpRow, attempt: number) {
     const statusCode = asAppError(error)?.statusCode ?? 500;
     const retryMs = statusCode >= 500 ? FOLLOW_UP_RETRY_MS[attempt] : undefined;
     if (retryMs !== undefined) {
-      setTimeout(() => void requestFollowUpAlbum(row, attempt + 1), retryMs).unref();
+      // Written back while it waits, so a restart does not lose the album.
+      insertStmt.run(
+        row.job_id,
+        row.album_mbid,
+        row.album_name,
+        row.artist_mbid,
+        row.artist_name,
+        row.release_mbid,
+        row.created_at,
+      );
+      setTimeout(() => void claimFollowUp(row.job_id, attempt + 1), retryMs).unref();
     }
     logger.warn("library", "Album follow-up of a song request failed", {
       jobId: row.job_id,

@@ -269,6 +269,7 @@ test("a song that is in already gets its album at once", async () => {
   assert.equal(spy.mock.calls.length, 0);
   vi.spyOn(downloadTracker, "getJob").mockReturnValue({ status: "done" } as never);
   await followUps.followSongWithAlbum(jobId, request);
+  await new Promise((resolve) => setTimeout(resolve, 20)); // it goes on in the background
   assert.equal(spy.mock.calls.length, 1);
 });
 
@@ -293,6 +294,62 @@ test("a song asked for while the song database is busy still brings its album la
     groups.set("album-live", { secondaryTypes: ["Live"] });
     assert.equal(await followUps.queueAlbumAfterSong("job-live"), null);
     assert.equal(spy.mock.calls.length, 1);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test("an album waiting for another try is asked for after a restart, once, and only when its song is in", async () => {
+  groups.set("album-1", { secondaryTypes: [] });
+  await followUps.rememberAlbumFollowUp("job-in", request);
+  await followUps.rememberAlbumFollowUp("job-coming", request);
+  vi.spyOn(downloadTracker, "getJob").mockImplementation(
+    (id) => ({ status: id === "job-in" ? "done" : "pending" }) as never,
+  );
+  const waiting = () =>
+    (
+      db.prepare("SELECT job_id FROM song_album_followups ORDER BY job_id").all() as {
+        job_id: string;
+      }[]
+    ).map((row) => row.job_id);
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  try {
+    const spy = vi
+      .spyOn(libraryManager, "requestAlbumFromSearch")
+      .mockRejectedValueOnce(Object.assign(new Error("down"), { statusCode: 503 }))
+      .mockResolvedValue({ success: true } as never);
+    await followUps.queueAlbumAfterSong("job-in");
+    assert.equal(spy.mock.calls.length, 1);
+    assert.deepEqual(waiting(), ["job-coming", "job-in"]);
+
+    // the restart: the old process and its timer are gone, the row is still there
+    await followUps.resumeAlbumFollowUps();
+    assert.equal(spy.mock.calls.length, 2);
+    assert.deepEqual(waiting(), ["job-coming"]);
+
+    // a timer that did survive finds nothing left to do
+    await vi.advanceTimersByTimeAsync(followUps.FOLLOW_UP_RETRY_MS[0]!);
+    assert.equal(spy.mock.calls.length, 2);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test("an album is not asked for again after its last try", async () => {
+  groups.set("album-1", { secondaryTypes: [] });
+  await followUps.rememberAlbumFollowUp("job-last", request);
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  try {
+    const spy = vi
+      .spyOn(libraryManager, "requestAlbumFromSearch")
+      .mockRejectedValue(Object.assign(new Error("down"), { statusCode: 503 }));
+    await followUps.queueAlbumAfterSong("job-last");
+    for (const ms of followUps.FOLLOW_UP_RETRY_MS) await vi.advanceTimersByTimeAsync(ms);
+    assert.equal(spy.mock.calls.length, 1 + followUps.FOLLOW_UP_RETRY_MS.length);
+    assert.equal(
+      (db.prepare("SELECT COUNT(*) AS n FROM song_album_followups").get() as { n: number }).n,
+      0,
+    );
   } finally {
     vi.useRealTimers();
   }
