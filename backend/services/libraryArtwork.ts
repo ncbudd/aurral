@@ -378,7 +378,10 @@ async function findDeezerCover(
   trackTitle: string,
 ): Promise<ArtworkLookup> {
   try {
-    const cover = await findDeezerAlbumCover(artistName, albumTitle, { trackTitle });
+    const cover = await findDeezerAlbumCover(artistName, albumTitle, {
+      trackTitle,
+      sameAlbum: true,
+    });
     return cover ? await downloadArtwork(cover) : { artwork: null };
   } catch {
     return { artwork: null, transient: true };

@@ -566,6 +566,39 @@ describe("with sign-in required", () => {
     assert.deepEqual(requests, [cover("new-single"), gone, cover("dead-link"), cover("encore")]);
   });
 
+  test("a song's cover stands in for its album only when it comes from that album", async (t) => {
+    const cover = (name: string) => `https://deezer.example/${name}.png`;
+    const requests = stubImageHost(t, blue);
+    const songArtist = { name: "Song Cover Artist" };
+    const libraryArtist = libraryStore.upsertLibraryArtist({
+      identityKey: "song-cover-artist",
+      name: songArtist.name,
+    });
+    const onAlbum = async (name: string, deezerTitle: string, file: string) => {
+      vi.spyOn(http, "get").mockImplementation(async (url, options) => {
+        if (!url.startsWith("https://api.deezer.com/")) return realGet(url, options);
+        const data = url.includes("/search/track")
+          ? [
+              {
+                id: 1,
+                title: "0",
+                artist: songArtist,
+                album: { id: 1, title: deezerTitle, cover_xl: cover(file) },
+              },
+            ]
+          : [];
+        return { status: 200, statusText: "", headers: {}, data: { data } };
+      });
+      const album = await albumFixture(name, [null], { artistId: libraryArtist.id });
+      return (await requestCover(album.id)).status;
+    };
+
+    assert.notEqual(await onAlbum("Best Of The Band", "Another Record", "wrong"), 200);
+    assert.equal(await onAlbum("Night Drive", "Night Drive (Deluxe Edition)", "deluxe"), 200);
+    assert.equal(await onAlbum("Short One", "Short One - EP", "ep"), 200);
+    assert.deepEqual(requests, [cover("deluxe"), cover("ep")]);
+  });
+
   test("a changed album file replaces the cached art", async () => {
     const album = await albumFixture("changed-file", [image]);
     assert.equal(await isBlue((await requestCover(album.id)).body), false);
