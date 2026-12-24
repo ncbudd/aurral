@@ -12,7 +12,7 @@ const [
   { dbOps },
   libraryStore,
   managementStore,
-  { downloadTracker },
+  { downloadTracker, TRACK_ATTEMPT_LIMIT },
   { downloadWorker },
   { libraryManager },
   { requestLibraryTrack, ownsSameSong },
@@ -554,6 +554,33 @@ test("an owned song is found among hundreds of titles that start the same way", 
   add("Right Artist", "The Owned One", 1000);
   assert.equal(ownsSameSong({ artistName: "Right Artist", trackName: "The Owned One" }), true);
   assert.equal(ownsSameSong({ artistName: "Many Songs", trackName: "The Owned One" }), false);
+});
+
+test("asking again for a song whose download was cancelled starts a new download", async () => {
+  const song = { artistName: "Cancelled Artist", trackName: "Cancelled Song" };
+  const first = await requestLibraryTrack(song);
+  assert.ok("jobId" in first && first.jobId);
+  downloadTracker.setCancelled(first.jobId);
+  assert.equal(getJob(first.jobId).status, "cancelled");
+
+  const automatic = await requestLibraryTrack(song, { automatic: true });
+  assert.ok("alreadyQueued" in automatic, "monitoring leaves a cancelled song alone");
+
+  const again = await requestLibraryTrack(song);
+  assert.ok("jobId" in again && again.jobId && again.jobId !== first.jobId);
+  assert.equal(getJob(again.jobId).status, "pending");
+});
+
+test("monitoring stops asking for a song that failed too often, a person still can", async () => {
+  const song = { artistName: "Failing Artist", trackName: "Failing Song" };
+  for (let attempt = 0; attempt < TRACK_ATTEMPT_LIMIT; attempt += 1) {
+    const id = downloadTracker.addJob(song, "library", { skipAttemptCap: true });
+    downloadTracker.setFailed(requireFixture(id), "no source");
+  }
+  const automatic = await requestLibraryTrack(song, { automatic: true });
+  assert.deepEqual(automatic, { queued: false, skipped: true });
+  const asked = await requestLibraryTrack(song);
+  assert.equal(asked.queued, true);
 });
 
 function getJob(id: Parameters<typeof downloadTracker.getJob>[0]) {
