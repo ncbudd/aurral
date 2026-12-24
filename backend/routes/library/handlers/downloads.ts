@@ -28,7 +28,9 @@ import { invalidateRequestsCache } from "../../requests.ts";
 function readActiveDownloads() {
   const albums = new Set<string>();
   const artists = new Set<string>();
+  const albumLeft: Record<string, number> = {};
   const tracks = downloadTracker.getActiveLibraryRefs().map((row) => {
+    if (row.album_mbid) albumLeft[row.album_mbid] = (albumLeft[row.album_mbid] ?? 0) + 1;
     if (row.request_group_id) {
       if (row.album_mbid) albums.add(row.album_mbid);
       if (row.artist_mbid) artists.add(row.artist_mbid);
@@ -42,7 +44,7 @@ function readActiveDownloads() {
       status: row.status,
     };
   });
-  return { albums: [...albums], artists: [...artists], tracks };
+  return { albums: [...albums], artists: [...artists], tracks, albumLeft };
 }
 
 let activeDownloadsCache:
@@ -55,6 +57,13 @@ function getActiveLibraryDownloads() {
     activeDownloadsCache = { revision, payload: readActiveDownloads() };
   }
   return activeDownloadsCache.payload;
+}
+
+// LOCAL PATCH (album progress): how many songs each album still waits for, without the list of songs (which is
+// megabytes long in a busy hour). Hearth asks for it every few seconds while an album is on its way.
+function getActiveAlbumProgress() {
+  const { albums, artists, albumLeft } = getActiveLibraryDownloads();
+  return { albums, artists, tracks: [], albumLeft };
 }
 
 const id = v.union([v.string(), v.number()]);
@@ -314,6 +323,7 @@ export default new Hono<AppEnv>()
   )
   .get("/downloads/active", noCache, (c) => {
     try {
+      if (c.req.query("only") === "albums") return c.json(getActiveAlbumProgress(), 200);
       const { albums, artists, tracks } = getActiveLibraryDownloads();
       return c.json(
         {
