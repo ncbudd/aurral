@@ -703,104 +703,193 @@ export function matchesArtistCredit(expectedArtist: string, candidateArtist: unk
   return Boolean(primary && candidate === primary);
 }
 
-// "Album", "Album (Deluxe Edition)" and "Album - EP" are the same record for a cover.
-const recordKey = (title: unknown) =>
-  normalizeTitle(withoutTrailingEdition(String(title ?? "")).replace(/\s+-\s+(?:EP|Single)$/i, ""));
+// "Album", "Album (Deluxe Edition)" and "Album - EP" are the same record for a cover; "Album (Live)" is not.
+function recordKey(value: unknown) {
+  const title = String(value ?? "").replace(/\s+-\s+(?:EP|Single)$/i, "");
+  const key = normalizeTitle(title);
+  return key && /(?:[([]|\s-\s+)live\b/i.test(title) ? `${key} (live)` : key;
+}
+
+type CoverSource = {
+  title?: string | null;
+  cover_xl?: string | null;
+  cover_big?: string | null;
+  cover_medium?: string | null;
+};
+const coverUrl = (album: CoverSource | null | undefined) =>
+  album?.cover_xl || album?.cover_big || album?.cover_medium || null;
+
+type FoundRecord = { title: string; cover: string };
 
 /**
- * A cover for an album, or for a song of it. Without the album itself, a song's cover may come from any
- * record it is on; with `sameAlbum` only from this album, so a "Greatest Hits" never shows another record.
+ * What Deezer has for an artist and a title. Its search by field misses records that its plain search
+ * finds (Angra's "Aqua"), so a `thorough` search asks the plain one when the first has nothing that fits.
  */
+async function searchRecords<Schema extends v.GenericSchema>(
+  schema: LooseIntegrationSchema<Schema>,
+  field: "album" | "track",
+  searchArtist: string,
+  title: string,
+  thorough: boolean,
+  pick: (item: v.InferOutput<Schema>) => FoundRecord | null,
+) {
+  const artist = searchTerm(searchArtist).replace(/_+/g, " ");
+  const wanted = searchTerm(title);
+  const byField = `artist:"${artist}" ${field}:"${wanted}"`;
+  for (const q of thorough ? [byField, `${artist} ${wanted}`] : [byField]) {
+    const items = await deezerList(schema, `/search/${field}`, { query: { q }, timeoutMs: 5000 });
+    const records = items.map(pick).filter((record) => record !== null);
+    if (records.length) return records;
+  }
+  return [];
+}
+
+type CoverSearch = { artistName: string; searchArtist: string; thorough: boolean };
+
+function findRecordsNamed({ artistName, searchArtist, thorough }: CoverSearch, albumTitle: string) {
+  const wanted = normalizeTitle(withoutTrailingEdition(albumTitle)) || normalizeTitle(albumTitle);
+  const pick = (album: v.InferOutput<typeof deezerAlbumSearchSchema>) => {
+    const cover = coverUrl(album);
+    const title = String(album.title ?? "");
+    const fits = cover && wanted && isAlike(title, wanted);
+    return fits && matchesArtistCredit(artistName, album.artist?.name) ? { title, cover } : null;
+  };
+  return searchRecords(deezerAlbumSearchSchema, "album", searchArtist, albumTitle, thorough, pick);
+}
+
+async function findRecordsWithTrack(
+  { artistName, searchArtist, thorough }: CoverSearch,
+  trackTitle: string,
+) {
+  const titles = [
+    trackTitle,
+    withoutFeaturedArtists(trackTitle),
+    withoutTrailingEdition(trackTitle),
+  ];
+  const variants = [...new Set(titles.filter(Boolean))];
+  const wanted = new Set(variants.map((title) => normalizeTitle(title)).filter(Boolean));
+  const pick = (track: v.InferOutput<typeof deezerTrackSchema>) => {
+    const cover = coverUrl(track.album);
+    if (!cover || !matchesArtistCredit(artistName, track.artist?.name)) return null;
+    const fits = [track.title, track.title_short].some((title) =>
+      wanted.has(normalizeTitle(title)),
+    );
+    return fits ? { title: String(track.album?.title ?? ""), cover } : null;
+  };
+  for (const variant of variants.slice(0, 2)) {
+    const records = await searchRecords(
+      deezerTrackSchema,
+      "track",
+      searchArtist,
+      variant,
+      thorough,
+      pick,
+    );
+    if (records.length) return records;
+  }
+  return [];
+}
+
+// "Two Sevens Clash" and "Two Sevens Clash 30th Anniversary": one name is the start of the other.
+function isAlike(title: string, wanted: string) {
+  const key = normalizeTitle(withoutTrailingEdition(title)) || normalizeTitle(title);
+  return Boolean(key && (`${wanted} `.startsWith(`${key} `) || `${key} `.startsWith(`${wanted} `)));
+}
+
+// What file names add to an album: "Aqua CD", "Hide U 2012 WEB", "Hellblade OST", "Leave Home - Rough Mixes".
+const FILE_NAME_TAIL =
+  /(?:^|[\s-]+)(?:web|cdm|cds|cdr|cdep|vls|ost|flac|lp|vinyl|soundtrack|(?:cd|disc|disk)\s*\d{0,2}|(?:19|20)\d{2})$/iu;
+
+const plainArtist = (name: string) =>
+  name
+    .replace(/\s*\([^)]*\)?/gu, "")
+    .split(/_+|\s+[-–—]\s+/u)[0]
+    ?.trim() || name;
+
+function plainAlbum(title: string, artistName: string) {
+  const artist = primaryArtistCredit(artistName) || artistName;
+  let text = title.trim();
+  if (text.toLowerCase().startsWith(`${artist.toLowerCase()} `)) {
+    text = text.slice(artist.length).replace(/^[\s–—:-]+/u, "");
+  }
+  text = text.replace(/^(?:19|20)\d{2}[\s–—-]+(?=\p{L})/u, "");
+  // Release names end in brackets: "Most Known Unknown(Explicit)  [320]  kbps".
+  text = text.split(/\s*[([{]|\s+[-–—]\s+/u)[0]?.trim() ?? "";
+  for (let last = ""; last !== text;) {
+    last = text;
+    text = text.replace(FILE_NAME_TAIL, "").trim();
+  }
+  return text || title;
+}
+
+type CoverMatch = { url: string; sameRecord: boolean };
+
+/**
+ * A cover for an album, from the album itself or from a record one of its songs is on. `sameRecord` is only
+ * true for the album by its exact names: a stand-in, or a match by cleaned-up names, may be another record.
+ */
+export async function findDeezerCover(
+  artistName: string,
+  albumTitle: string,
+  trackTitles: readonly string[],
+): Promise<CoverMatch | null> {
+  const asNamed = await findCoverByNames(artistName, albumTitle, trackTitles, true);
+  if (asNamed?.match === "same") return { url: asNamed.cover, sameRecord: true };
+  const artist = plainArtist(artistName);
+  const album = plainAlbum(albumTitle, artist);
+  const cleaner = artist !== artistName || normalizeTitle(album) !== normalizeTitle(albumTitle);
+  const asCleaned =
+    cleaner && asNamed?.match !== "alike"
+      ? await findCoverByNames(artist, album, trackTitles, true)
+      : null;
+  const best = asCleaned && asCleaned.match !== "other" ? asCleaned : (asNamed ?? asCleaned);
+  return best && { url: best.cover, sameRecord: false };
+}
+
+type NamedCover = { cover: string; match: "same" | "alike" | "other" };
+
+function closestRecord(records: FoundRecord[], albumTitle: string): NamedCover | null {
+  const wantedRecord = recordKey(albumTitle);
+  const wanted = normalizeTitle(withoutTrailingEdition(albumTitle)) || wantedRecord;
+  const same = records.find(({ title }) => wantedRecord && recordKey(title) === wantedRecord);
+  if (same) return { cover: same.cover, match: "same" };
+  const alike = records.find(({ title }) => wanted && isAlike(title, wanted));
+  if (alike) return { cover: alike.cover, match: "alike" };
+  return records[0] ? { cover: records[0].cover, match: "other" } : null;
+}
+
+async function findCoverByNames(
+  artistName: string,
+  albumTitle: string,
+  trackTitles: readonly string[],
+  thorough: boolean,
+): Promise<NamedCover | null> {
+  const searchArtist = primaryArtistCredit(artistName) || artistName.trim();
+  if (!artistNameKey(searchArtist)) return null;
+  const search = { artistName, searchArtist, thorough };
+  let best: NamedCover | null = null;
+  for (const title of new Set([albumTitle.trim(), withoutTrailingEdition(albumTitle)])) {
+    if (!title) continue;
+    const found = closestRecord(await findRecordsNamed(search, title), albumTitle);
+    if (found?.match === "same") return found;
+    best ??= found;
+  }
+  for (const trackTitle of new Set(trackTitles.map((title) => title.trim()).filter(Boolean))) {
+    const found = closestRecord(await findRecordsWithTrack(search, trackTitle), albumTitle);
+    if (found?.match === "same") return found;
+    if (!best || (best.match === "other" && found?.match === "alike")) best = found;
+  }
+  return best;
+}
+
+/** One quick look per name, for covers of songs that are not in the library. */
 export async function findDeezerAlbumCover(
   artistName: string,
   albumTitle: string,
-  trackOption: string | { trackTitle?: string; sameAlbum?: boolean } = {},
+  trackOption: string | { trackTitle?: string } = {},
 ) {
   const trackTitle = typeof trackOption === "string" ? trackOption : trackOption.trackTitle || "";
-  const sameAlbum = typeof trackOption === "string" ? false : Boolean(trackOption.sameAlbum);
-  const fullArtist = artistName.trim();
-  const searchArtist = primaryArtistCredit(fullArtist) || fullArtist;
-  const artistQueries = searchArtist ? [searchArtist] : [];
-  if (!artistQueries.some((name) => artistNameKey(name))) return null;
-
-  const titleVariants = [
-    ...new Set([albumTitle.trim(), withoutTrailingEdition(albumTitle)].filter(Boolean)),
-  ];
-  for (const searchArtist of artistQueries) {
-    for (const title of titleVariants) {
-      const wanted = normalizeTitle(title);
-      const albums = await deezerList(deezerAlbumSearchSchema, "/search/album", {
-        query: {
-          q: `artist:"${searchTerm(searchArtist)}" album:"${searchTerm(title)}"`,
-        },
-        timeoutMs: 5000,
-      });
-      const cover = albums
-        .filter(
-          (album) =>
-            matchesArtistCredit(artistName, album.artist?.name) &&
-            normalizeTitle(album.title) === wanted,
-        )
-        .map((album) => album.cover_xl || album.cover_big || album.cover_medium)
-        .find(Boolean);
-      if (cover) return cover;
-    }
-  }
-
-  const trimmedTrack = trackTitle.trim();
-  if (!trimmedTrack) return null;
-  const trackVariants = [
-    ...new Set(
-      [
-        trimmedTrack,
-        withoutFeaturedArtists(trimmedTrack),
-        withoutTrailingEdition(trimmedTrack),
-      ].filter(Boolean),
-    ),
-  ];
-  const wantedTrackKeys = new Set(
-    trackVariants.map((value) => normalizeTitle(value)).filter(Boolean),
-  );
-  const wantedAlbumKeys = new Set(
-    titleVariants.map((value) => normalizeTitle(value)).filter(Boolean),
-  );
-
-  for (const searchArtist of artistQueries) {
-    for (const queryTrack of trackVariants.slice(0, 2)) {
-      const tracks = await deezerList(deezerTrackSchema, "/search/track", {
-        query: {
-          q: `artist:"${searchTerm(searchArtist)}" track:"${searchTerm(queryTrack)}"`,
-        },
-        timeoutMs: 5000,
-      });
-      const matchingTracks = tracks.filter((track) => {
-        if (!matchesArtistCredit(artistName, track.artist?.name)) return false;
-        const titleKey = normalizeTitle(track.title);
-        const shortKey = normalizeTitle(track.title_short);
-        return (
-          wantedTrackKeys.has(titleKey) || (Boolean(shortKey) && wantedTrackKeys.has(shortKey))
-        );
-      });
-      const albumMatchedCover = matchingTracks
-        .filter((track) => wantedAlbumKeys.has(normalizeTitle(track.album?.title)))
-        .map(
-          (track) => track.album?.cover_xl || track.album?.cover_big || track.album?.cover_medium,
-        )
-        .find(Boolean);
-      if (albumMatchedCover) return albumMatchedCover;
-      const wantedRecord = recordKey(albumTitle);
-      const fallbackCover = matchingTracks
-        .filter(
-          (track) => !sameAlbum || (wantedRecord && recordKey(track.album?.title) === wantedRecord),
-        )
-        .map(
-          (track) => track.album?.cover_xl || track.album?.cover_big || track.album?.cover_medium,
-        )
-        .find(Boolean);
-      if (fallbackCover) return fallbackCover;
-    }
-  }
-  return null;
+  return (await findCoverByNames(artistName, albumTitle, [trackTitle], false))?.cover ?? null;
 }
 
 export async function resolveDeezerAlbumForPreview({

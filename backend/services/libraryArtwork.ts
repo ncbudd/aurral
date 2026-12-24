@@ -22,6 +22,7 @@ import {
   fetchOptimizedImage,
   inspectAndOptimizeImageBuffer,
   resizeImageFile,
+  inspectImageBuffer,
 } from "./imageProxyService.ts";
 import { getArtistImage } from "./imageService.ts";
 import {
@@ -34,13 +35,15 @@ import getSharp from "./sharpConfig.ts";
 import { requestMediaWorker, shouldOffloadMedia } from "./mediaWorkerClient.ts";
 import { readLibraryMetadata } from "./libraryMetadata.ts";
 import { fetchReleaseGroupCoverUrl } from "./releaseGroupCoverService.ts";
-import { findDeezerAlbumCover } from "./apiClients/deezer.ts";
+import { findDeezerCover } from "./apiClients/deezer.ts";
 import { parseFriendMediaPath } from "./friendLibraries/friendLibraryStore.ts";
 import { fetchFriendAlbumArtwork } from "./friendLibraries/peerClient.ts";
 
 export type LibraryArtworkKind = "album" | "artist";
 type Artwork = { buffer: Uint8Array; contentType: string };
-type ArtworkLookup = { artwork: Artwork | null; transient?: boolean; fromFiles?: boolean };
+/** `keepOut`: shown, but never written into the album folder as its cover. */
+type ArtworkLookup = { artwork: Artwork | null; transient?: boolean; keepOut?: boolean };
+type FolderPicture = { folder: string; name: string; rank: number };
 type StoredArtwork = { filePath: string; contentType: string };
 
 const ARTWORK_DIR = path.join(resolveAurralDataDir(), "library-artwork");
@@ -57,6 +60,14 @@ const SIDECAR_CONTENT_TYPES: Record<string, string> = {
   ".png": "image/png",
   ".webp": "image/webp",
 };
+// Other pictures in an album folder: "00-artist-album-web-2023.jpg" is often the cover, "...-proof.jpg" a photo
+// of the disc, "Back" and "Booklet" never the front.
+const FRONT_NAME = /(?:^|[^a-z])(?:cover|front)(?:[^a-z]|$)/i;
+const PHOTO_NAME = /(?:^|[^a-z])proof(?:[^a-z]|$)/i;
+const INNER_NAME =
+  /(?:^|[^a-z])(?:back|booklet|inside|inlay|tray|matrix|obi|spine|log|nfo|thumb)\d*(?:[^a-z]|$)|[^a-z](?:cd|disc|disk|label)\s*\d*\.[a-z]+$/i;
+const MAX_FOLDER_PICTURES = 6;
+const COVER_TRACKS = 3;
 const STORED_EXTENSIONS: Record<string, string> = {
   "image/webp": "webp",
   "image/gif": "gif",
@@ -118,13 +129,21 @@ const albumFilesStmt = db.prepare<[number], Pick<LibraryMediaFilesRow, "path">>(
   `SELECT path FROM library_media_files
   WHERE album_id = ? AND available = 1 ORDER BY path COLLATE NOCASE LIMIT 100`,
 );
-const albumTrackStmt = db.prepare<[number], Pick<LibraryTracksRow, "title">>(
+const albumTracksStmt = db.prepare<[number, number], Pick<LibraryTracksRow, "title">>(
   `SELECT track.title
   FROM library_album_tracks AS link
   JOIN library_tracks AS track ON track.id = link.track_id
   WHERE link.album_id = ?
   ORDER BY link.disc_number, link.track_number, track.id
-  LIMIT 1`,
+  LIMIT ?`,
+);
+// "folder/" up to "folder0", the next character: every file below the folder.
+const folderAlbumsStmt = db.prepare<[string, string], { titles: number }>(
+  `SELECT COUNT(DISTINCT album.title) AS titles
+  FROM library_media_files AS media
+  JOIN library_albums AS album ON album.id = media.album_id
+  WHERE media.source IN ('aurral', 'readonly', 'flow') AND media.path > ? AND media.path < ?
+    AND media.available = 1`,
 );
 const aurralFilesStmt = db.prepare<[number], Pick<LibraryMediaFilesRow, "path">>(
   "SELECT path FROM library_media_files WHERE album_id = ? AND available = 1 AND source = 'aurral'",
@@ -311,7 +330,7 @@ function sidecarRank(name: string) {
   return SIDECAR_NAMES.indexOf(path.basename(name, path.extname(name)).toLowerCase());
 }
 
-async function readSidecarCover(folder: string) {
+async function readSidecarCover(folder: string, others: FolderPicture[]) {
   let realFolder: string;
   let names: string[];
   try {
@@ -320,6 +339,12 @@ async function readSidecarCover(folder: string) {
   } catch {
     return null;
   }
+  others.push(
+    ...names.flatMap((name) => {
+      const rank = folderPictureRank(name);
+      return rank < 0 || sidecarRank(name) >= 0 ? [] : [{ folder, name, rank }];
+    }),
+  );
   const candidates = names
     .map((name) => ({ name, rank: sidecarRank(name) }))
     .filter((candidate) => candidate.rank >= 0)
@@ -341,20 +366,75 @@ async function readSidecarCover(folder: string) {
   return null;
 }
 
+function folderPictureRank(name: string) {
+  if (!SIDECAR_CONTENT_TYPES[path.extname(name).toLowerCase()] || name.startsWith(".")) return -1;
+  if (path.basename(name, path.extname(name)).toLowerCase() === ORIGINAL_COVER) return -1;
+  if (INNER_NAME.test(name)) return 3;
+  if (PHOTO_NAME.test(name)) return 2;
+  return FRONT_NAME.test(name) ? 0 : 1;
+}
+
+/**
+ * A picture with any other name, for an album no cover was found for. First only one that looks like a
+ * cover (square, not a photo or a back); as a last resort (`anything`) a photo of the disc too.
+ */
+const readFolderPicture = (pictures: readonly FolderPicture[], anything: boolean) =>
+  localArtworkQueue.add(() => pickFolderPicture(pictures, anything));
+
+async function pickFolderPicture(pictures: readonly FolderPicture[], anything: boolean) {
+  // A folder with songs of several albums says nothing about whose picture it is.
+  const ofOneAlbum = new Map(
+    [...new Set(pictures.map(({ folder }) => folder))].map((folder) => [
+      folder,
+      (folderAlbumsStmt.get(`${folder}/`, `${folder}0`)?.titles ?? 0) <= 1,
+    ]),
+  );
+  const candidates = pictures
+    .filter(({ folder, rank }) => ofOneAlbum.get(folder) && (anything || rank < 2))
+    .sort((left, right) => left.rank - right.rank || left.name.localeCompare(right.name))
+    .slice(0, MAX_FOLDER_PICTURES);
+  for (const { folder, name } of candidates) {
+    try {
+      const picturePath = await fs.realpath(path.join(folder, name));
+      if (path.dirname(picturePath) !== (await fs.realpath(folder))) continue;
+      const stat = await fs.stat(picturePath);
+      if (!stat.isFile() || stat.size > MAX_SOURCE_IMAGE_BYTES) continue;
+      const buffer = await fs.readFile(picturePath);
+      const contentType = pictureContentType(buffer);
+      if (!anything) {
+        const { width = 0, height = 0 } = await inspectImageBuffer(buffer, contentType);
+        if (Math.abs(width - height) > 0.1 * Math.max(width, height)) continue;
+      }
+      const cover = await renderCover(buffer, contentType);
+      if (cover) return cover;
+    } catch {
+      continue;
+    }
+  }
+  return null;
+}
+
+// The bytes say what a picture is; some files label a JPEG as PNG, or give no type at all.
+function pictureContentType(data: Uint8Array | undefined, label = "") {
+  const start = Buffer.from(data?.subarray(0, 12) ?? []).toString("latin1");
+  if (start.startsWith("\xff\xd8")) return "image/jpeg";
+  if (start.startsWith("\x89PNG")) return "image/png";
+  if (start.startsWith("RIFF") && start.endsWith("WEBP")) return "image/webp";
+  return label.toLowerCase().replace(/^image\/jpg$/, "image/jpeg");
+}
+
 async function readEmbeddedCover(filePath: string) {
   try {
     const metadata = await parseFile(filePath, { duration: false });
     const picture = await selectCover(metadata.common.picture);
-    const contentType = String(picture?.format || "")
-      .toLowerCase()
-      .replace(/^image\/jpg$/, "image/jpeg");
+    const contentType = pictureContentType(picture?.data, String(picture?.format || ""));
     return await renderCover(picture?.data, contentType);
   } catch {
     return null;
   }
 }
 
-async function readLocalFileArtwork(filePaths: readonly string[]) {
+async function readLocalFileArtwork(filePaths: readonly string[], others: FolderPicture[]) {
   const [first] = filePaths;
   if (!first) return null;
   const checkedFolders = new Set<string>();
@@ -362,7 +442,7 @@ async function readLocalFileArtwork(filePaths: readonly string[]) {
   if (firstEmbedded) return firstEmbedded;
   const firstFolder = path.dirname(first);
   checkedFolders.add(firstFolder);
-  const firstSidecar = await readSidecarCover(firstFolder);
+  const firstSidecar = await readSidecarCover(firstFolder, others);
   if (firstSidecar) return firstSidecar;
 
   for (let start = 1; start < filePaths.length; start += LOCAL_ARTWORK_CONCURRENCY) {
@@ -374,7 +454,7 @@ async function readLocalFileArtwork(filePaths: readonly string[]) {
       const folder = path.dirname(filePath);
       if (checkedFolders.has(folder)) continue;
       checkedFolders.add(folder);
-      const sidecar = await readSidecarCover(folder);
+      const sidecar = await readSidecarCover(folder, others);
       if (sidecar) return sidecar;
     }
   }
@@ -387,7 +467,11 @@ async function readFriendArtwork(grantId: string, remoteAlbumId: number) {
   return renderCover(remote.buffer, remote.contentType);
 }
 
-async function readFileArtwork(albumId: number, localOnly = false) {
+/** `others` gets the pictures in the album's folders that are not named like a cover. */
+async function readFileArtwork(
+  albumId: number,
+  { localOnly = false, others = [] }: { localOnly?: boolean; others?: FolderPicture[] } = {},
+) {
   const localFiles: string[] = [];
   let friendRef: { grantId: string; remoteAlbumId: number } | null = null;
   for (const file of albumFilesStmt.all(albumId)) {
@@ -399,7 +483,7 @@ async function readFileArtwork(albumId: number, localOnly = false) {
     localFiles.push(file.path);
   }
   if (localFiles.length > 0) {
-    const local = await localArtworkQueue.add(() => readLocalFileArtwork(localFiles));
+    const local = await localArtworkQueue.add(() => readLocalFileArtwork(localFiles, others));
     if (local) return local;
   }
   if (!localOnly && friendRef) {
@@ -433,17 +517,19 @@ async function findArtistPhoto(mbid: string): Promise<ArtworkLookup> {
   return { artwork: null, transient: Boolean(photo?.transient || image.transientError) };
 }
 
-async function findDeezerCover(
+async function findDeezerArtwork(
+  albumId: number,
   artistName: string,
   albumTitle: string,
-  trackTitle: string,
 ): Promise<ArtworkLookup> {
   try {
-    const cover = await findDeezerAlbumCover(artistName, albumTitle, {
-      trackTitle,
-      sameAlbum: true,
-    });
-    return cover ? await downloadArtwork(cover) : { artwork: null };
+    const cover = await findDeezerCover(
+      artistName,
+      albumTitle,
+      albumTracksStmt.all(albumId, COVER_TRACKS).map((track) => track.title),
+    );
+    if (!cover) return { artwork: null };
+    return { ...(await downloadArtwork(cover.url)), keepOut: !cover.sameRecord };
   } catch {
     return { artwork: null, transient: true };
   }
@@ -470,8 +556,9 @@ async function findReleaseGroupCover(
 }
 
 async function findAlbumCover(albumId: number): Promise<ArtworkLookup> {
-  const fileArtwork = await readFileArtwork(albumId);
-  if (fileArtwork) return { artwork: fileArtwork, fromFiles: true };
+  const others: FolderPicture[] = [];
+  const fileArtwork = await readFileArtwork(albumId, { others });
+  if (fileArtwork) return { artwork: fileArtwork, keepOut: true };
   const album = albumStmt.get(albumId);
   if (!album) return { artwork: null };
   const metadataUrl = metadataImageUrl(album.metadata_json);
@@ -479,15 +566,27 @@ async function findAlbumCover(albumId: number): Promise<ArtworkLookup> {
   if (fromMetadata?.artwork) return fromMetadata;
   const fromReleaseGroup = await findReleaseGroupCover(album);
   if (fromReleaseGroup.artwork) return fromReleaseGroup;
-  const trackTitle = albumTrackStmt.get(albumId)?.title || "";
-  const fromDeezer = await findDeezerCover(album.artist_name, album.title, trackTitle);
-  if (fromDeezer.artwork) return fromDeezer;
+  const substitute = await findSubstituteCover(albumId, album, others);
+  if (substitute.artwork) return substitute;
   return {
     artwork: null,
     transient: Boolean(
-      fromMetadata?.transient || fromReleaseGroup.transient || fromDeezer.transient,
+      fromMetadata?.transient || fromReleaseGroup.transient || substitute.transient,
     ),
   };
+}
+
+async function findSubstituteCover(
+  albumId: number,
+  album: { artist_name: string; title: string },
+  others: readonly FolderPicture[],
+): Promise<ArtworkLookup> {
+  const folderCover = await readFolderPicture(others, false);
+  if (folderCover) return { artwork: folderCover, keepOut: true };
+  const fromDeezer = await findDeezerArtwork(albumId, album.artist_name, album.title);
+  if (fromDeezer.artwork) return fromDeezer;
+  const folderPhoto = await readFolderPicture(others, true);
+  return folderPhoto ? { artwork: folderPhoto, keepOut: true } : fromDeezer;
 }
 
 async function findAlbumArtwork(albumId: number): Promise<ArtworkLookup> {
@@ -591,7 +690,7 @@ async function loadLocalAlbumArtwork(id: number, version: string): Promise<Store
   const folder = itemFolder("album", id);
   const stored = await readStoredArtwork(folder, version);
   if (stored) return stored;
-  const fileArtwork = await readFileArtwork(id, true);
+  const fileArtwork = await readFileArtwork(id, { localOnly: true });
   return fileArtwork ? storeArtwork("album", id, version, fileArtwork) : null;
 }
 
@@ -606,14 +705,14 @@ async function loadArtwork(
   if (stored) return stored;
   const scannedAt = latestScanStmt.get()?.completedAt ?? 0;
   if (missingArtwork.get(key) === scannedAt) return null;
-  const { artwork, transient, fromFiles } =
+  const { artwork, transient, keepOut } =
     kind === "album" ? await findAlbumArtwork(id) : await findArtistArtwork(id);
   const created = artwork ? await storeArtwork(kind, id, version, artwork) : null;
   if (!artwork || !created) {
     missingArtwork.set(key, scannedAt, transient ? TRANSIENT_TTL_SECONDS : MISSING_TTL_SECONDS);
     return null;
   }
-  if (kind === "album" && !fromFiles) await writeFolderCovers(id, artwork);
+  if (kind === "album" && !keepOut) await writeFolderCovers(id, artwork);
   return created;
 }
 
