@@ -152,6 +152,7 @@ type SlskdHelpers = {
     message: string,
     logDetails?: object,
   ) => Promise<PipelinePayload | null>;
+  hasSourceAfter: (payload: SlskdPayload) => boolean;
 };
 
 type SearchStepFields = {
@@ -252,6 +253,10 @@ const SOULSEEK_LOGIN_RECHECK_SECONDS = 60;
 const SOULSEEK_LOGIN_WAIT_LIMIT_MS = 45 * 60 * 1000;
 // LOCAL PATCH (person's request): someone is waiting for this song, so the next source gets it soon.
 export const SOULSEEK_LOGIN_WAIT_REQUEST_MS = 2 * 60 * 1000;
+
+// LOCAL PATCH (only source): giving up helps nobody when no other source is left. slskd can stay logged
+// out for more than an hour while it reads a large share after a restart.
+const SOULSEEK_LOGIN_WAIT_ONLY_SOURCE_MS = 6 * 60 * 60 * 1000;
 
 export function soulseekLoginWaitLimitMs(jobId: string) {
   return downloadTracker.isUserRequest(downloadTracker.getJob(jobId))
@@ -981,7 +986,9 @@ function waitForSoulseekLogin(
   detail?: string,
 ) {
   const since = Number(payload.soulseekLoggedOutSince) || Date.now();
-  const limitMs = soulseekLoginWaitLimitMs(job.id);
+  const limitMs = helpers.hasSourceAfter(payload)
+    ? soulseekLoginWaitLimitMs(job.id)
+    : SOULSEEK_LOGIN_WAIT_ONLY_SOURCE_MS;
   if (Date.now() - since >= limitMs) {
     return helpers.failOrTryNextSource(
       { ...payload, soulseekLoggedOutSince: null },
