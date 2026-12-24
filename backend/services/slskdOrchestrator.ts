@@ -250,6 +250,14 @@ const SKIPPED_SCAN_DIRS = new Set([".aurral-slskd-shared", ".git", "node_modules
 export const POLL_DELAY_SECONDS = 3;
 const SOULSEEK_LOGIN_RECHECK_SECONDS = 60;
 const SOULSEEK_LOGIN_WAIT_LIMIT_MS = 45 * 60 * 1000;
+// LOCAL PATCH (person's request): someone is waiting for this song, so the next source gets it soon.
+export const SOULSEEK_LOGIN_WAIT_REQUEST_MS = 2 * 60 * 1000;
+
+export function soulseekLoginWaitLimitMs(jobId: string) {
+  return downloadTracker.isUserRequest(downloadTracker.getJob(jobId))
+    ? SOULSEEK_LOGIN_WAIT_REQUEST_MS
+    : SOULSEEK_LOGIN_WAIT_LIMIT_MS;
+}
 // slskd runs a few searches at once and queues the rest. A search still queued
 // after this long means slskd is stuck, so the step deletes it and moves to the
 // next source instead of holding one of Aurral's slskd search slots forever.
@@ -268,6 +276,9 @@ let slskdConsecutiveStalls = 0;
 let slskdBulkPauseReason: string | null = null;
 
 function pauseSlskdBulkDispatch(reason: string, now = Date.now()) {
+  // Every job on slskd reports the same logout: only the first one counts, or four jobs
+  // turned a 2-minute pause into 15 minutes at once.
+  if (now < slskdBulkPausedUntil) return;
   const nextMs = slskdBulkBackoffMs
     ? Math.min(slskdBulkBackoffMs * 2, SLSKD_BULK_BACKOFF_MAX_MS)
     : SLSKD_BULK_BACKOFF_INITIAL_MS;
@@ -970,11 +981,12 @@ function waitForSoulseekLogin(
   detail?: string,
 ) {
   const since = Number(payload.soulseekLoggedOutSince) || Date.now();
-  if (Date.now() - since >= SOULSEEK_LOGIN_WAIT_LIMIT_MS) {
+  const limitMs = soulseekLoginWaitLimitMs(job.id);
+  if (Date.now() - since >= limitMs) {
     return helpers.failOrTryNextSource(
       { ...payload, soulseekLoggedOutSince: null },
       job,
-      `${SOULSEEK_LOGGED_OUT_MESSAGE} after waiting ${SOULSEEK_LOGIN_WAIT_LIMIT_MS / 60000} minutes`,
+      `${SOULSEEK_LOGGED_OUT_MESSAGE} after waiting ${limitMs / 60000} minutes`,
     );
   }
   if (!payload.soulseekLoggedOutSince) {
