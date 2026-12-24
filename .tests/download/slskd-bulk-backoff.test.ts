@@ -53,3 +53,12 @@ test("Sustained stalled queued searches pause bulk dispatch after threshold", ()
   assert.equal(slskd.isSlskdBulkPaused(t0 + 1000), false);
   assert.equal(slskd.getSlskdBulkBackoffState(t0 + 1000).consecutiveStalls, 0);
 });
+
+test("several jobs reporting the same logout pause bulk work once, not for the maximum time", () => {
+  slskd.recordSlskdHealthy();
+  const t0 = 3_000_000;
+  for (let job = 0; job < 5; job += 1) slskd.recordSlskdLoggedOut("not logged in", t0 + job * 100);
+  assert.equal(slskd.getSlskdBulkBackoffState(t0).backoffMs, slskd.SLSKD_BULK_BACKOFF_INITIAL_MS);
+  assert.equal(slskd.isSlskdBulkPaused(t0 + slskd.SLSKD_BULK_BACKOFF_INITIAL_MS + 1), false);
+  slskd.recordSlskdHealthy();
+});

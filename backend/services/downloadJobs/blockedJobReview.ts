@@ -251,7 +251,15 @@ export async function autoResolveBlockedJob(
 export async function autoResolveBlockedJobs(options: { reviewMode?: ReviewMode } = {}) {
   let resolved = 0;
   for (const job of downloadTracker.getByStatus("blocked")) {
-    if (await autoResolveBlockedJob(job.id, options)) resolved += 1;
+    try {
+      if (await autoResolveBlockedJob(job.id, options)) resolved += 1;
+    } catch (error) {
+      // One file that cannot be moved must not keep every song after it waiting.
+      logger.warn("downloads", "Automatic review failed for one song", {
+        jobId: job.id,
+        error: asAppError(error)?.message,
+      });
+    }
   }
   return resolved;
 }

@@ -1,5 +1,5 @@
 import { createTrackedJob, trackedJob } from "./fixtures.ts";
-import { test, beforeEach, afterEach, afterAll } from "vite-plus/test";
+import { test, beforeEach, afterEach, afterAll, vi } from "vite-plus/test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import fs from "node:fs/promises";
@@ -15,13 +15,15 @@ const [
   { db },
   { dbOps },
   trackerModule,
-  { DENIED_CANDIDATE_LIMIT, autoResolveBlockedJob, hasApprovalFollowUps },
+  { DENIED_CANDIDATE_LIMIT, autoResolveBlockedJob, autoResolveBlockedJobs, hasApprovalFollowUps },
+  { logger },
 ] = await setupIsolatedBackend(
   "auto-review",
   () => import("../../backend/config/db-sqlite.ts"),
   () => import("../../backend/db/helpers/index.ts"),
   () => import("../../backend/services/downloadJobs/downloadTracker.ts"),
   () => import("../../backend/services/downloadJobs/blockedJobReview.ts"),
+  () => import("../../backend/services/logger.ts"),
 );
 
 const { downloadTracker, NEEDS_ATTENTION_REASON } = trackerModule;
@@ -188,4 +190,31 @@ test("with reviewMode auto, a job stops as needs attention after DENIED_CANDIDAT
       assert.ok(job.error?.includes(NEEDS_ATTENTION_REASON));
     }
   }
+});
+
+test("a song whose review throws does not keep the songs after it waiting", async () => {
+  const ids = ["One", "Two"].map((trackName) => {
+    const id = createTrackedJob(
+      downloadTracker,
+      { artistName: "Artist Name", trackName },
+      "library",
+    );
+    downloadTracker.setDownloading(id);
+    downloadTracker.setBlocked(
+      id,
+      "Needs verification",
+      path.join(state.baseDir, "gone", `${trackName}.mp3`),
+    );
+    return id;
+  });
+  let thrown = 0;
+  vi.spyOn(logger, "info").mockImplementation((_scope, message) => {
+    if (thrown === 0 && String(message).startsWith("Automatic review")) {
+      thrown += 1;
+      throw new Error("cannot move the file");
+    }
+  });
+  assert.equal(await autoResolveBlockedJobs(), 1);
+  assert.equal(thrown, 1);
+  assert.equal(ids.filter((id) => trackedJob(downloadTracker, id).status === "blocked").length, 1);
 });

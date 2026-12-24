@@ -32,8 +32,7 @@ const ownedTitlesStmt = db.prepare<[string], { title: string; artistName: string
   JOIN library_media_files AS media ON media.track_id = track.id AND media.available = 1
   LEFT JOIN library_albums AS album ON album.id = media.album_id
   LEFT JOIN library_artists AS artist ON artist.id = album.artist_id
-  WHERE lower(track.title) LIKE ?
-  LIMIT 200
+  WHERE track.title LIKE ?
 `);
 
 export function ownsSameSong({
@@ -44,9 +43,12 @@ export function ownsSameSong({
   const artist = artistNameKey(artistName);
   if (!title || !artist) return false;
   const prefix = `${title.toLowerCase().slice(0, 3).replace(/[%_]/g, "")}%`;
-  return ownedTitlesStmt
-    .all(prefix)
-    .some((row) => artistNameKey(row.artistName) === artist && isSameSongTitle(row.title, title));
+  // No row limit: "the..." alone matches thousands of songs, and past a limit an owned song
+  // was missed and downloaded a second time.
+  for (const row of ownedTitlesStmt.iterate(prefix)) {
+    if (isSameSongTitle(row.title, title) && artistNameKey(row.artistName) === artist) return true;
+  }
+  return false;
 }
 
 const libraryTrackStmt = db.prepare("SELECT 1 FROM library_tracks WHERE mbid = ? LIMIT 1");

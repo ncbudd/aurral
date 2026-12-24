@@ -15,7 +15,7 @@ const [
   { downloadTracker },
   { downloadWorker },
   { libraryManager },
-  { requestLibraryTrack },
+  { requestLibraryTrack, ownsSameSong },
 ] = await setupIsolatedBackend(
   "aurral-track-monitoring",
   () => import("../../backend/config/db-sqlite.ts"),
@@ -524,6 +524,36 @@ test("requesting a shared recording for another album downloads it instead of re
   const readOnlyJob = getJob(onReadOnlyAlbum.jobId);
   assert.equal(readOnlyJob.albumMbid, readOnlyAlbumMbid);
   assert.equal(readOnlyJob.trackMbid, sharedTrack.mbid);
+});
+
+test("an owned song is found among hundreds of titles that start the same way", () => {
+  const add = (artistName: string, title: string, index: number) => {
+    const artist = libraryStore.upsertLibraryArtist({
+      identityKey: `name:${artistName}`,
+      name: artistName,
+    });
+    const album = libraryStore.upsertLibraryAlbum({
+      identityKey: `name:${artistName}:album`,
+      artistId: artist.id,
+      title: "Album",
+    });
+    const track = libraryStore.upsertLibraryTrack({
+      identityKey: `name:${artistName}:${title}`,
+      title,
+      artistName,
+    });
+    libraryStore.upsertLibraryMediaFile({
+      scanId: undefined,
+      trackId: track.id,
+      albumId: album.id,
+      source: "aurral",
+      path: path.join(isolatedState.dataDir, "owned", `${index}.flac`),
+    });
+  };
+  for (let index = 0; index < 250; index += 1) add("Many Songs", `The Song ${index}`, index);
+  add("Right Artist", "The Owned One", 1000);
+  assert.equal(ownsSameSong({ artistName: "Right Artist", trackName: "The Owned One" }), true);
+  assert.equal(ownsSameSong({ artistName: "Many Songs", trackName: "The Owned One" }), false);
 });
 
 function getJob(id: Parameters<typeof downloadTracker.getJob>[0]) {

@@ -79,6 +79,11 @@ export const MIX_RESERVED_SLOTS = 2;
 // them. When the normal slots are full, a person's requests may run up to this many at once.
 export const REQUEST_RESERVED_SLOTS = 3;
 const JOB_COOLDOWN_MS = 750;
+// LOCAL PATCH (copy waits): a song that waits for a copy already under way is looked at again when
+// that copy ends, and otherwise after these growing pauses. Without them a reserved slot took the
+// same song again every 750 ms: 2,300 passes for one song in two hours (2026-12-23).
+const COPY_WAIT_FIRST_MS = 2_000;
+const COPY_WAIT_MAX_MS = 60_000;
 const REUSE_REPAIR_INTERVAL_MS = 30 * 60 * 1000;
 const WORKER_STOPPED_CODE = "WORKER_STOPPED";
 const PLAYLIST_MUTATION_CODE = "PLAYLIST_MUTATION_IN_PROGRESS";
@@ -122,6 +127,7 @@ type CurrentJob = Pick<
 };
 type ActiveJob = { playlistType: string; promise: Promise<void> };
 type ReleaseWait = { waits: number; readyAt: number };
+type CopyWait = { waits: number; readyAt: number; sourceJobId: string };
 type JobMetrics = {
   jobId: string;
   finishedAt: number;
@@ -152,6 +158,7 @@ export class DownloadWorker {
   declare runGeneration: number;
   declare playlistFinalizing: Set<string>;
   declare releaseWaits: Map<string, ReleaseWait>;
+  declare copyWaits: Map<string, CopyWait>;
   declare downloadMetrics: {
     completedTracks: number;
     completedTrackAttempts: number;
@@ -176,6 +183,7 @@ export class DownloadWorker {
     this.runGeneration = 0;
     this.playlistFinalizing = new Set();
     this.releaseWaits = new Map();
+    this.copyWaits = new Map();
     this.downloadMetrics = {
       completedTracks: 0,
       completedTrackAttempts: 0,
@@ -340,6 +348,26 @@ export class DownloadWorker {
     return this.activeCount + searching >= concurrency || waiting >= concurrency * 4;
   }
 
+  // A pending job that must not start yet: its release or another copy of its song is still awaited.
+  _isHeld(jobId: string, now: number) {
+    if ((this.releaseWaits.get(jobId)?.readyAt ?? 0) > now) return true;
+    const wait = this.copyWaits.get(jobId);
+    if (!wait || wait.readyAt <= now) return false;
+    const source = downloadTracker.getJob(wait.sourceJobId)?.status;
+    return source === "pending" || source === "downloading";
+  }
+
+  _waitForCopy(job: DownloadJob, sourceJobId: string | undefined, reason?: string | null) {
+    const waits = (this.copyWaits.get(job.id)?.waits || 0) + 1;
+    const pauseMs = Math.min(COPY_WAIT_MAX_MS, COPY_WAIT_FIRST_MS * 2 ** Math.min(waits - 1, 10));
+    this.copyWaits.set(job.id, {
+      waits,
+      readyAt: Date.now() + pauseMs,
+      sourceJobId: sourceJobId || "",
+    });
+    downloadTracker.deferPendingToBack(job.id, reason, { keepRetryTier: true });
+  }
+
   // Mix songs that hold a slot: running in this worker or searching in the pipeline.
   _countMixJobsInFlight(flowIds: Set<string>) {
     let busy = 0;
@@ -365,7 +393,7 @@ export class DownloadWorker {
       (job) =>
         isMixJob(job, flowIds) &&
         !this.activeJobs.has(job.id) &&
-        !((this.releaseWaits.get(job.id)?.readyAt ?? 0) > now) &&
+        !this._isHeld(job.id, now) &&
         isPlaylistOwnerActive(job?.playlistId || job?.playlistType),
       null,
     );
@@ -395,7 +423,7 @@ export class DownloadWorker {
       (job) =>
         downloadTracker.isUserRequest(job, sizes) &&
         !this.activeJobs.has(job.id) &&
-        !((this.releaseWaits.get(job.id)?.readyAt ?? 0) > now) &&
+        !this._isHeld(job.id, now) &&
         isPlaylistOwnerActive(job?.playlistId || job?.playlistType),
       null,
     );
@@ -406,7 +434,7 @@ export class DownloadWorker {
     return downloadTracker.getNextPendingMatching(
       (job) =>
         !this.activeJobs.has(job.id) &&
-        !((this.releaseWaits.get(job.id)?.readyAt ?? 0) > now) &&
+        !this._isHeld(job.id, now) &&
         isPlaylistOwnerActive(job.playlistId || job.playlistType),
       this.ownerTurns,
     );
@@ -443,6 +471,10 @@ export class DownloadWorker {
     let readyAt = Infinity;
     for (const [jobId, wait] of this.releaseWaits) {
       if (downloadTracker.getJob(jobId)?.status !== "pending") this.releaseWaits.delete(jobId);
+      else readyAt = Math.min(readyAt, wait.readyAt);
+    }
+    for (const [jobId, wait] of this.copyWaits) {
+      if (downloadTracker.getJob(jobId)?.status !== "pending") this.copyWaits.delete(jobId);
       else readyAt = Math.min(readyAt, wait.readyAt);
     }
     if (Number.isFinite(readyAt)) this._scheduleProcessIn(readyAt - Date.now());
@@ -887,10 +919,10 @@ export class DownloadWorker {
         return;
       }
       if (reuse.deferred) {
-        downloadTracker.deferPendingToBack(job.id, reuse.reason, { keepRetryTier: true });
-        this._scheduleProcessIn(JOB_COOLDOWN_MS);
+        this._waitForCopy(job, reuse.sourceJobId, reuse.reason);
         return;
       }
+      this.copyWaits.delete(job.id);
       await this._dispatchPipelineAfterReuse(job, runGeneration, Boolean(metadataUnreachable));
     } catch (error) {
       this._recordJobRunMetrics(job.id, perfStartCpu, perfStartHr, completionCheckMs, error);
