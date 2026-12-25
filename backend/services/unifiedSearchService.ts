@@ -279,8 +279,10 @@ function pickTop(
 const foundNothing = ({ artists, albums, tracks, labels }: CatalogSearchResult) =>
   !artists.length && !albums.length && !tracks.length && !labels.length;
 
-// LOCAL PATCH (song home): the songs a person most likely means, the top one and the exact
-// matches, are tied to their own release before anyone presses Download.
+// LOCAL PATCH (song home): the songs a person most likely means are tied to their own release
+// before anyone presses Download: the top one, the exact matches, then the most played, since
+// "Springsteen Santa Claus Is Comin' to Town" matches no song exactly. A search for an artist
+// lists songs nobody asked for by name.
 async function withCheckedSongs(
   songs: (Ranked<TrackSearchResult> & { track: ProviderTrack })[],
   top: UnifiedSearchItem | null,
@@ -288,10 +290,11 @@ async function withCheckedSongs(
   signal: AbortSignal | undefined,
 ) {
   const checked = songs
-    .filter(({ item, quality }) => item === top || quality === MATCH.exact)
+    .filter(({ quality }) => quality === MATCH.exact || top?.type !== "artist")
     .sort(
       (left, right) =>
         Number(right.item === top) - Number(left.item === top) ||
+        Number(right.quality === MATCH.exact) - Number(left.quality === MATCH.exact) ||
         right.popularity - left.popularity,
     )
     .slice(0, MAX_SONGS_CHECKED);
