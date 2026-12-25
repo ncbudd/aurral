@@ -310,7 +310,7 @@ async function withCheckedSongs(
         right.popularity - left.popularity,
     )
     .slice(0, MAX_SONGS_CHECKED);
-  const homes = await withSongHomes(
+  const { songs: homes, complete } = await withSongHomes(
     checked.map(({ track }) => track),
     albums,
     signal,
@@ -321,15 +321,20 @@ async function withCheckedSongs(
       return home && home !== track ? [[item, toSong(home)] as const] : [];
     }),
   );
-  // A song can move to a recording the answer already listed.
+  // A song can move to a recording the answer already listed, and two to the same one.
+  const homesTaken = new Set<string>();
   const tracks = new Map<string, TrackSearchResult>();
   for (const { item } of songs) {
     const listed = moved.get(item) ?? item;
-    if (!tracks.has(listed.key) || moved.has(item)) tracks.set(listed.key, listed);
+    if (homesTaken.has(listed.key)) continue;
+    if (moved.has(item)) homesTaken.add(listed.key);
+    else if (tracks.has(listed.key)) continue;
+    tracks.set(listed.key, listed);
   }
   return {
     top: (top?.type === "track" && moved.get(top)) || top,
     tracks: [...tracks.values()],
+    complete,
   };
 }
 
@@ -374,7 +379,7 @@ async function buildCatalogFromRaw(
   signal: AbortSignal | undefined,
   fallbackTracks: ProviderTrack[] = [],
   fallbackAlbums: ProviderAlbum[] = [],
-): Promise<Catalog> {
+): Promise<{ catalog: Catalog; complete: boolean }> {
   const artists = rankArtists(query, result.artists);
   const releases = mergeCatalogAlbums(result.albums, fallbackAlbums);
   const albums = rankAlbums(query, releases);
@@ -383,7 +388,7 @@ async function buildCatalogFromRaw(
   const [lead] = artists;
   const clearArtist = top === lead?.item && lead.quality === MATCH.exact && lead.popularity > 0;
   const checked = await withCheckedSongs(songs, top, releases, signal);
-  return {
+  const catalog: Catalog = {
     top: checked.top,
     artists: artists
       .filter((entry) => !clearArtist || entry.quality === MATCH.exact || entry.popularity > 0)
@@ -392,6 +397,7 @@ async function buildCatalogFromRaw(
     tracks: checked.tracks,
     labels: result.labels.map(toLabel),
   };
+  return { catalog, complete: checked.complete };
 }
 
 async function fetchRawCatalog(text: string, signal: AbortSignal | undefined) {
@@ -434,11 +440,8 @@ async function searchCatalog(
         available: false,
       };
     }
-    return {
-      catalog: await buildCatalogFromRaw(query, primary.result, signal),
-      complete: true,
-      available: true,
-    };
+    const built = await buildCatalogFromRaw(query, primary.result, signal);
+    return { ...built, available: true };
   }
   const mb = await searchMusicbrainzCatalog(text, {
     includeTracks: musicbrainz !== "albums",
@@ -453,9 +456,10 @@ async function searchCatalog(
       available: false,
     };
   }
+  const built = await buildCatalogFromRaw(query, primary.result, signal, mb.tracks, mb.albums);
   return {
-    catalog: await buildCatalogFromRaw(query, primary.result, signal, mb.tracks, mb.albums),
-    complete: primary.available && !mb.failed,
+    catalog: built.catalog,
+    complete: primary.available && !mb.failed && built.complete,
     available: true,
   };
 }
