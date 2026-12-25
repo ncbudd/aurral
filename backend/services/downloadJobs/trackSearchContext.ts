@@ -1,6 +1,7 @@
 import { guessArtistMbid } from "../artistMatch.ts";
 import { findTrackReleaseGroup } from "../apiClients/crossProvider.ts";
 import { artistNameKey, searchDeezerTracks } from "../apiClients/deezer.ts";
+import { isClipOf } from "../songHome.ts";
 import { normalizeMatchText, titleSimilarity } from "../trackMatching/nativeMatcher.ts";
 import {
   isSameSongTitle,
@@ -1040,6 +1041,15 @@ async function applyDiscoveredReleaseDetails(
     });
     clearUnlistedReleasePin(base, releaseContext, releaseTrack);
     matchedTrackDurationMs = releaseTrack?.durationMs || matchedTrack?.durationMs || null;
+    if (isClipOf(matchedTrackDurationMs, base.durationMs)) {
+      // LOCAL PATCH (song home): the release only holds a clip of the song that was asked for, so
+      // neither its length nor its identity is the song's.
+      clearAlbumIdentity(base);
+      base.albumName = null;
+      base.releaseYear = null;
+      releaseContext = null;
+      matchedTrackDurationMs = null;
+    }
   } else if (!unreachable) {
     base.releaseMbid = null;
   }

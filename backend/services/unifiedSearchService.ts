@@ -21,6 +21,7 @@ import { withOwnedTracks } from "./queueTracks.ts";
 import { logger, safeLogDiagnostic } from "./logger.ts";
 import { searchMusicbrainzCatalog, searchUnifiedCatalog } from "./providers/metadataProvider.ts";
 import { parsePositiveInt } from "./searchService.ts";
+import { searchOtherSpelling, withSongHomes } from "./songHome.ts";
 import { withCoverUrls } from "./releaseGroupCoverService.ts";
 import {
   MATCH,
@@ -37,6 +38,7 @@ import {
 const DEFAULT_LIMIT = 5;
 const MAX_LIMIT = 30;
 const CATALOG_WINDOW = 30;
+const MAX_SONGS_CHECKED = 3;
 const CATALOG_PLAYLIST_LIMIT = 12;
 const MIN_USER_PLAYLIST_TRACKS = 20;
 
@@ -271,14 +273,61 @@ function pickTop(
 ): UnifiedSearchItem | null {
   const [artist] = artists;
   const [album] = albums;
-  if (artist && isStrongArtistTopMatch(artist, songs.length > 0)) return artist.item;
   const [song] = songs
     .filter((entry) => entry.quality === MATCH.exact)
     .sort((left, right) => right.popularity - left.popularity);
+  // LOCAL PATCH (song home): "Billie Jean" is the famous song, not an artist of that name whom
+  // hardly anybody plays.
+  const songIsBigger = Boolean(artist && song && song.popularity > artist.popularity);
+  if (artist && !songIsBigger && isStrongArtistTopMatch(artist, songs.length > 0)) {
+    return artist.item;
+  }
   const exactAlbum = album?.quality === MATCH.exact ? album : null;
   const exactChoice = pickExactSongOrAlbum(song, exactAlbum);
   if (exactChoice) return exactChoice;
   return artist?.item ?? album?.item ?? songs[0]?.item ?? null;
+}
+
+const foundNothing = ({ artists, albums, tracks, labels }: CatalogSearchResult) =>
+  !artists.length && !albums.length && !tracks.length && !labels.length;
+
+// LOCAL PATCH (song home): the songs a person most likely means, the top one and the exact
+// matches, are tied to their own release before anyone presses Download.
+async function withCheckedSongs(
+  songs: (Ranked<TrackSearchResult> & { track: ProviderTrack })[],
+  top: UnifiedSearchItem | null,
+  albums: ProviderAlbum[],
+  signal: AbortSignal | undefined,
+) {
+  const checked = songs
+    .filter(({ item, quality }) => item === top || quality === MATCH.exact)
+    .sort(
+      (left, right) =>
+        Number(right.item === top) - Number(left.item === top) ||
+        right.popularity - left.popularity,
+    )
+    .slice(0, MAX_SONGS_CHECKED);
+  const homes = await withSongHomes(
+    checked.map(({ track }) => track),
+    albums,
+    signal,
+  );
+  const moved = new Map(
+    checked.flatMap(({ item, track }, index) => {
+      const home = homes[index];
+      return home && home !== track ? [[item, toSong(home)] as const] : [];
+    }),
+  );
+  // A song can move to a recording the answer already listed.
+  const tracks = new Map<string, TrackSearchResult>();
+  for (const { item } of songs) {
+    const listed = moved.get(item) ?? item;
+    if (!tracks.has(listed.key) || moved.has(item)) tracks.set(listed.key, listed);
+  }
+  return {
+    top: (top?.type === "track" && moved.get(top)) || top,
+    tracks: [...tracks.values()],
+  };
 }
 
 function mergeCatalogAlbums(primary: ProviderAlbum[], fallback: ProviderAlbum[]) {
@@ -292,6 +341,7 @@ function rankMergedSongs(query: SearchQuery, primary: ProviderTrack[], fallback:
     const item = toSong(track);
     return {
       item,
+      track,
       quality: bestMatch(query, ...albumSearchTexts(item)),
       popularity: track.listeners,
       fromPrimary,
@@ -315,25 +365,28 @@ function rankMergedSongs(query: SearchQuery, primary: ProviderTrack[], fallback:
   );
 }
 
-function buildCatalogFromRaw(
+async function buildCatalogFromRaw(
   query: SearchQuery,
   result: CatalogSearchResult,
+  signal: AbortSignal | undefined,
   fallbackTracks: ProviderTrack[] = [],
   fallbackAlbums: ProviderAlbum[] = [],
-): Catalog {
+): Promise<Catalog> {
   const artists = rankArtists(query, result.artists);
-  const albums = rankAlbums(query, mergeCatalogAlbums(result.albums, fallbackAlbums));
+  const releases = mergeCatalogAlbums(result.albums, fallbackAlbums);
+  const albums = rankAlbums(query, releases);
   const songs = rankMergedSongs(query, result.tracks, fallbackTracks);
   const top = pickTop(artists, albums, songs);
   const [lead] = artists;
   const clearArtist = top === lead?.item && lead.quality === MATCH.exact && lead.popularity > 0;
+  const checked = await withCheckedSongs(songs, top, releases, signal);
   return {
-    top,
+    top: checked.top,
     artists: artists
       .filter((entry) => !clearArtist || entry.quality === MATCH.exact || entry.popularity > 0)
       .map(({ item }) => item),
     albums: albums.map(({ item }) => item),
-    tracks: songs.map(({ item }) => item),
+    tracks: checked.tracks,
     labels: result.labels.map(toLabel),
   };
 }
@@ -360,9 +413,16 @@ async function searchCatalog(
   signal: AbortSignal | undefined,
   musicbrainz: MusicbrainzSearchScope | undefined,
 ) {
-  const query = parseSearchQuery(text);
+  let query = parseSearchQuery(text);
   if (!query) return null;
   const primary = await fetchRawCatalog(text, signal);
+  if (primary.available && foundNothing(primary.result)) {
+    const other = await searchOtherSpelling(text, CATALOG_WINDOW, signal);
+    if (other) {
+      primary.result = other.answer;
+      query = parseSearchQuery(other.text) ?? query;
+    }
+  }
   if (!musicbrainz) {
     if (!primary.available) {
       return {
@@ -372,7 +432,7 @@ async function searchCatalog(
       };
     }
     return {
-      catalog: buildCatalogFromRaw(query, primary.result),
+      catalog: await buildCatalogFromRaw(query, primary.result, signal),
       complete: true,
       available: true,
     };
@@ -391,7 +451,7 @@ async function searchCatalog(
     };
   }
   return {
-    catalog: buildCatalogFromRaw(query, primary.result, mb.tracks, mb.albums),
+    catalog: await buildCatalogFromRaw(query, primary.result, signal, mb.tracks, mb.albums),
     complete: primary.available && !mb.failed,
     available: true,
   };
