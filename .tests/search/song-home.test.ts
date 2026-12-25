@@ -452,3 +452,38 @@ test("a famous song tops an artist of the same name whom hardly anybody plays", 
   answers["the billie lantern"] = catalog(90_000);
   assert.equal((await searchUnified("The Billie Lantern")).top?.type, "artist");
 });
+
+test("a song found by half of the artist's name is checked, songs of a searched artist are not", async () => {
+  const title = "Midnight on the Harbor Wall";
+  song(
+    title,
+    {
+      title: "1978-12-15: Winterland",
+      type: "Album",
+      secondaryTypes: ["Live"],
+      releaseDate: "1978-12-15",
+      tracks: [{ recordingId: "rec-live", title, durationMs: 491_000 }],
+    },
+    [
+      {
+        title,
+        releaseDate: "1980-01-01",
+        tracks: [{ recordingId: "rec-single", title, durationMs: 267_600 }],
+      },
+    ],
+  );
+  deezer = () => [{ artist: "Harbor Collective", title, duration: 267 }];
+  const answer = answers[title.toLowerCase()] as object;
+  answers[`collective ${title.toLowerCase()}`] = answer;
+  const byHalf = await searchUnified(`Collective ${title}`);
+  assert.equal(byHalf.tracks[0]?.trackMbid, "rec-single");
+
+  asked = [];
+  answers["harbor collective"] = {
+    ...answer,
+    artists: [{ id: ARTIST, name: "Harbor Collective", listeners: 90_000 }],
+  };
+  const artist = await searchUnified("Harbor Collective");
+  assert.equal(artist.top?.type, "artist");
+  assert.equal(asked.length, 1, "only the search itself");
+});
