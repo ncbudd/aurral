@@ -46,11 +46,12 @@ let answers: Record<string, unknown> = {};
 let albums: Record<string, Album> = {};
 let deezer: (query: string) => DeezerEntry[] = () => [];
 let asked: string[] = [];
+let slowMs = 0;
 let artistName = "Harbor Collective";
 
 beforeAll(async () => {
   resetDatabase(db);
-  server = await createMockHttpServer((request, response) => {
+  server = await createMockHttpServer(async (request, response) => {
     const url = new URL(String(request.url), "http://metadata.test");
     asked.push(`${url.pathname}${url.search}`);
     response.setHeader("content-type", "application/json");
@@ -59,6 +60,7 @@ beforeAll(async () => {
       response.end(JSON.stringify({ artists: [], albums: [], tracks: [], ...(found as object) }));
       return;
     }
+    await new Promise((resolve) => setTimeout(resolve, slowMs));
     const album = albums[url.pathname.split("/").at(-1) ?? ""];
     if (!album) {
       response.writeHead(404).end("{}");
@@ -486,4 +488,85 @@ test("a song found by half of the artist's name is checked, songs of a searched 
   const artist = await searchUnified("Harbor Collective");
   assert.equal(artist.top?.type, "artist");
   assert.equal(asked.length, 1, "only the search itself");
+});
+
+test("a version named in the title is not swapped for the original", async () => {
+  const title = "Suspicious Harbor (Viva Lantern)";
+  song(
+    title,
+    {
+      title: "Remixes",
+      type: "Album",
+      secondaryTypes: ["Remix"],
+      releaseDate: "2010-12-13",
+      tracks: [{ recordingId: "rec-viva", title, durationMs: 264_000 }],
+    },
+    [
+      {
+        title: "Suspicious Harbor",
+        releaseDate: "1969-08-01",
+        tracks: [{ recordingId: "rec-original", title: "Suspicious Harbor", durationMs: 262_000 }],
+      },
+    ],
+  );
+  deezer = () => [{ artist: "Harbor Collective", title, duration: 264 }];
+  assert.equal((await topOf(title)).trackMbid, "rec-viva");
+});
+
+test("a check that ran out of time is not remembered", async () => {
+  const title = "Slow Lantern";
+  song(
+    title,
+    {
+      title: "Odd Bootleg",
+      type: "Album",
+      secondaryTypes: ["Live"],
+      tracks: [{ recordingId: "rec-live", title, durationMs: 491_000 }],
+    },
+    [
+      {
+        title,
+        releaseDate: "1980-01-01",
+        tracks: [{ recordingId: "rec-single", title, durationMs: 200_000 }],
+      },
+    ],
+  );
+  deezer = () => [{ artist: "Harbor Collective", title, duration: 200 }];
+  slowMs = 1_800;
+  assert.equal((await topOf(title)).trackMbid, "rec-live");
+  slowMs = 0;
+  assert.equal((await topOf(title)).trackMbid, "rec-single");
+});
+
+test("two entries that turn out to be one recording are listed once, under the first name", async () => {
+  const title = "Come Home to the Harbor";
+  song(
+    title,
+    {
+      title: "Long Road",
+      type: "Album",
+      releaseDate: "2007-10-30",
+      tracks: [{ recordingId: "rec-late", title, durationMs: 180_000 }],
+    },
+    [
+      {
+        title,
+        releaseDate: "1978-11-27",
+        tracks: [{ recordingId: "rec-single", title, durationMs: 177_440 }],
+      },
+    ],
+  );
+  const answer = answers[title.toLowerCase()] as { tracks: Record<string, unknown>[] };
+  answer.tracks.push({
+    ...answer.tracks[0],
+    recordingId: "rec-legacy",
+    title: `${title} (single version)`,
+    listeners: 40,
+  });
+  deezer = () => [{ artist: "Harbor Collective", title, duration: 177 }];
+  const { tracks } = await searchUnified(title);
+  assert.deepEqual(
+    tracks.map((track) => [track.trackMbid, track.title]),
+    [["rec-single", title]],
+  );
 });
