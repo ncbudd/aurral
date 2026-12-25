@@ -3,7 +3,11 @@ import { logger, safeLogDiagnostic } from "./logger.ts";
 import { getAlbumByMbid, searchUnifiedCatalog } from "./providers/metadataProvider.ts";
 import { getYear, selectAlbumRelease } from "./providers/metadataRanking.ts";
 import { searchKey, searchWords } from "./searchText.ts";
-import { isSameSongTitle } from "./trackMatching/titleText.ts";
+import {
+  isSameSongTitle,
+  withoutFeaturedArtists,
+  withoutRemasterLabel,
+} from "./trackMatching/titleText.ts";
 
 // LOCAL PATCH (song home): the song database ties each song it finds to one
 // release, and for many songs that is an odd one: a live bootleg, a bonus disc,
@@ -53,6 +57,13 @@ const isSong = (title: string | null | undefined, wanted: string) =>
     wanted.replace(PLAIN_VERSION, ""),
   );
 
+// "Suspicious Minds (Viva Elvis)" is not "Suspicious Minds": a version somebody picks by name
+// stays that version. A remaster or "(single version)" is the song itself.
+const nameOf = (title: string) =>
+  searchKey(withoutRemasterLabel(withoutFeaturedArtists(title).replace(PLAIN_VERSION, "")));
+
+const OWN_TYPES = new Set(["album", "ep", "single"]);
+
 const hasType = (release: { secondaryTypes: string[] }, types: Set<string>) =>
   release.secondaryTypes.some((type) => types.has(type.toLowerCase()));
 
@@ -66,6 +77,7 @@ function ownReleases(song: Song, releases: Release[]) {
         release.id &&
         release.id !== song.albumId &&
         release.artistId === song.artistId &&
+        OWN_TYPES.has(release.type.toLowerCase()) &&
         !hasType(release, NOT_ITS_OWN) &&
         // A single is named after its songs: "Please Come Home for Christmas / Funky New Year".
         isSong(release.title.split(" / ")[0], song.title),
@@ -122,7 +134,7 @@ async function songOnRelease(
   const tracks = album.releases
     .filter((entry) => !entry.status || entry.status.toLowerCase() === "official")
     .flatMap((entry) => entry.tracks)
-    .filter((track) => track.recordingId && isSong(track.title, song.title));
+    .filter((track) => track.recordingId && nameOf(track.title) === nameOf(song.title));
   const gap = (track: (typeof tracks)[number]) =>
     track.durationMs && lengthMs ? Math.abs(track.durationMs - lengthMs) : null;
   const [timed] = tracks
@@ -151,33 +163,37 @@ async function findHome(song: Song, releases: Release[], signal: AbortSignal): P
   const candidates = atHome && !clip ? own.filter(isEarlier) : own;
   // A length nobody confirms is the song's own, unless it could be a clip's.
   const length = usual ?? (mayBeClip ? null : song.durationMs);
-  let spare: Song | null = null;
-  for (const release of candidates.slice(0, MAX_RELEASES_TRIED)) {
-    const found = await songOnRelease(song, release, length, signal);
-    if (!found) continue;
-    const moved: Song = {
-      ...song,
-      recordingId: found.track.recordingId,
-      albumId: release.id ?? null,
-      albumTitle: release.title,
-      cover: release.coverUrl || song.cover,
-      durationMs: found.track.durationMs || length,
-    };
-    if (found.sure) return moved;
-    spare ??= moved;
-  }
-  return spare ?? song;
+  const found = await Promise.all(
+    candidates.slice(0, MAX_RELEASES_TRIED).map(async (release) => ({
+      release,
+      match: await songOnRelease(song, release, length, signal).catch(() => null),
+    })),
+  );
+  const best = found.find(({ match }) => match?.sure) ?? found.find(({ match }) => match);
+  if (!best?.match) return song;
+  const { release, match } = best;
+  return {
+    ...song,
+    recordingId: match.track.recordingId,
+    albumId: release.id ?? null,
+    albumTitle: release.title,
+    cover: release.coverUrl || song.cover,
+    durationMs: match.track.durationMs || length,
+  };
 }
 
-/** The songs with each one tied to its own release where the answer offers a better one. */
+/**
+ * The songs with each one tied to its own release where the answer offers a better one. Not
+ * `complete` when time ran out, so the next search looks again.
+ */
 export async function withSongHomes(
   songs: Song[],
   releases: Release[],
   signal: AbortSignal | undefined,
-): Promise<Song[]> {
+): Promise<{ songs: Song[]; complete: boolean }> {
   const limit = AbortSignal.timeout(LOOKUP_LIMIT_MS);
   const either = signal ? AbortSignal.any([signal, limit]) : limit;
-  return Promise.all(
+  const checked = await Promise.all(
     songs.map((song) =>
       findHome(song, releases, either).catch((error: unknown) => {
         signal?.throwIfAborted();
@@ -188,6 +204,7 @@ export async function withSongHomes(
       }),
     ),
   );
+  return { songs: checked, complete: !limit.aborted };
 }
 
 const pairs = (value: string) =>

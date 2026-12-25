@@ -298,7 +298,7 @@ async function withCheckedSongs(
         right.popularity - left.popularity,
     )
     .slice(0, MAX_SONGS_CHECKED);
-  const homes = await withSongHomes(
+  const { songs: homes, complete } = await withSongHomes(
     checked.map(({ track }) => track),
     albums,
     signal,
@@ -309,15 +309,20 @@ async function withCheckedSongs(
       return home && home !== track ? [[item, toSong(home)] as const] : [];
     }),
   );
-  // A song can move to a recording the answer already listed.
+  // A song can move to a recording the answer already listed, and two to the same one.
+  const homesTaken = new Set<string>();
   const tracks = new Map<string, TrackSearchResult>();
   for (const { item } of songs) {
     const listed = moved.get(item) ?? item;
-    if (!tracks.has(listed.key) || moved.has(item)) tracks.set(listed.key, listed);
+    if (homesTaken.has(listed.key)) continue;
+    if (moved.has(item)) homesTaken.add(listed.key);
+    else if (tracks.has(listed.key)) continue;
+    tracks.set(listed.key, listed);
   }
   return {
     top: (top?.type === "track" && moved.get(top)) || top,
     tracks: [...tracks.values()],
+    complete,
   };
 }
 
@@ -370,7 +375,7 @@ async function searchCatalog(text: string, signal: AbortSignal | undefined) {
   };
   return {
     catalog,
-    complete: true,
+    complete: checked.complete,
     available: true,
   };
 }
