@@ -10,10 +10,12 @@ import matches from "./handlers/matches.ts";
 import misc from "./handlers/misc.ts";
 import monitoring from "./handlers/monitoring.ts";
 import radio from "./handlers/radio.ts";
+import replacements from "./handlers/replacements.ts";
 import tracks from "./handlers/tracks.ts";
 
 export default new Hono<AppEnv>()
   .route("/", libraryIndex)
+  .route("/", replacements)
   .route("/", artwork)
   .route("/", artists)
   .route("/", matches)

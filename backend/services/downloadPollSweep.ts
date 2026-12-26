@@ -133,7 +133,8 @@ const movedWindow = (
   payload.lastProgress !== seen.patch.lastProgress ||
   payload.lastProgressAt !== seen.patch.lastProgressAt ||
   (payload.progress ?? null) !== seen.patch.progress ||
-  (payload.tailSince ?? null) !== seen.patch.tailSince;
+  (payload.tailSince ?? null) !== seen.patch.tailSince ||
+  payload.pace?.at !== seen.patch.pace?.at;
 
 async function sweepSlskd(rows: Parked[], now: number) {
   let listed: Map<string, Awaited<ReturnType<typeof slskdClient.listDownloads>>[number]>;

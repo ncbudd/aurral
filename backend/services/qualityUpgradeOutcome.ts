@@ -14,6 +14,7 @@ import { adoptLibraryFileIdentity } from "./libraryFiles/fileIdentity.ts";
 import { playlistManager } from "./playlists/playlistManager.ts";
 import { scheduleLibraryScan } from "./libraryScanWorker.ts";
 import { removeSidecars, transferSidecars } from "./libraryFiles/fileTransfer.ts";
+import { finishReplacementJob } from "./songReplacement.ts";
 
 type AudioQuality = ReturnType<typeof classifyAudioQuality>;
 
@@ -70,6 +71,7 @@ async function discardUpgrade(
     original?.finalPath &&
     (path.resolve(finalPath) === path.resolve(original.finalPath) || !isAurralOwnedPath(finalPath));
   if (!kept) await fs.rm(finalPath, { force: true }).catch(() => {});
+  finishReplacementJob(upgradeJob.id, { failed: "The old file is gone" });
   downloadTracker.removeJob(upgradeJob.id);
   return null;
 }
@@ -107,6 +109,7 @@ export async function finalizeQualityUpgradeSuccess(
       });
     });
   }
+  finishReplacementJob(upgradeJob.id, { newPath: upgradedPath });
   downloadTracker.removeJob(upgradeJob.id);
   const playlistIds = [
     ...changed.map((job) => job.playlistType),
@@ -143,6 +146,7 @@ export async function finalizeQualityUpgradeFailure(
   if (original && !upgradeJob.manualReplacementSearch) {
     downloadTracker.markQualityUpgradeChecked(original.id, { missed: true });
   }
+  finishReplacementJob(upgradeJob.id, { failed: message });
   if (upgradeJob.id) downloadTracker.removeJob(upgradeJob.id);
   if (!original) return;
   recordTrackJobActivity({

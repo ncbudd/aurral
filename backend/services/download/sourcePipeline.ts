@@ -29,6 +29,7 @@ import {
   writeAudioMetadata,
 } from "../downloadUtils.ts";
 import { logger } from "../logger.ts";
+import { withReplacementCheck } from "../songReplacement.ts";
 import {
   albumGrabJobs,
   blockAlbumGrabSource,
@@ -1378,14 +1379,14 @@ async function commitValidatedDownload({
   return committed.result;
 }
 
-function validateSourceDownloadFile(
+async function validateSourceDownloadFile(
   payload: SourcePayload,
   source: DownloadSource,
   resolvedTrack: ResolvedTrack,
   candidate: NonNullable<SourcePayload["candidates"]>[number] | null,
   filePath: string,
 ) {
-  return validateDownloadedTrackFile({
+  const validation = await validateDownloadedTrackFile({
     request: resolvedTrack,
     candidate: candidate?.candidate ?? candidate,
     filePath,
@@ -1396,6 +1397,7 @@ function validateSourceDownloadFile(
       isrcRecordingMbid: payload.isrcRecordingMbid ?? null,
     },
   });
+  return withReplacementCheck(validation, payload.jobId, filePath);
 }
 
 async function handleFinalize(

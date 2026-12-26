@@ -383,6 +383,44 @@ test("an slskd transfer that waits in an uploader's queue moves on after 10 minu
   assert.equal(moved.find((done) => done.phase === "download")?.candidateIndex, 1);
 });
 
+test("while somebody waits for a song, a slow or queued slskd source gives way to the next one", async () => {
+  const slow = {
+    transfer: () => ({
+      id: "waited",
+      state: "InProgress",
+      bytesTransferred: 1000 + (Date.now() - origin) * 20,
+      size: 30_000_000,
+    }),
+    until: SWEEP_MS + 30 * SECOND,
+    reason: /was slow/,
+  };
+  const queued = {
+    transfer: () => ({ id: "waited", state: "Queued, Remotely", bytesTransferred: 0, size: 9 }),
+    until: SWEEP_MS + 90 * SECOND + 1,
+    reason: /uploader's queue/,
+  };
+  for (const { transfer, until, reason } of [slow, queued]) {
+    for (const waitedFor of [true, false]) {
+      reset();
+      const payload = { ...slskdPoll("waited", 2), waitedFor };
+      vi.spyOn(slskd, "getTransfer").mockImplementation(async () => transfer());
+      vi.spyOn(slskd, "listDownloads").mockImplementation(async () => [transfer()]);
+      await continuePipeline(payload);
+
+      const waiting = await run(origin + until - SWEEP_MS);
+      assert.equal(count(waiting, "poll", "slskd"), 0);
+      const moved = await run(origin + until + SWEEP_MS);
+      const next = moved.find((done) => done.phase === "download");
+      assert.equal(next?.candidateIndex, waitedFor ? 1 : undefined);
+      if (!waitedFor) continue;
+      const outcome = db
+        .prepare<[], { reason: string }>("SELECT reason FROM slskd_transfer_history")
+        .all();
+      assert.match(outcome[0]?.reason ?? "", reason);
+    }
+  }
+});
+
 test("an slskd album with one file left waits out its 20 minute tail, counted from the sweep that saw it", async () => {
   const payload = slskdAlbumPoll("album", 3);
   setTransfer("album-0", "Completed, Succeeded");

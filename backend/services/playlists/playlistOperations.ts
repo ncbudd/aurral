@@ -35,6 +35,7 @@ import {
 } from "../downloadJobs/fileReuse.ts";
 import { downloadTracker } from "../downloadJobs/downloadTracker.ts";
 import { resolveAurralOwnedTrackJob } from "../libraryTrackResearchService.ts";
+import { beginReplacement, failReplacement, isReplacementOpen } from "../songReplacement.ts";
 import { isAurralOwnedPath } from "../qualityProfile.ts";
 import { playlistManager } from "./playlistManager.ts";
 import { isAnyDownloadSourceConfigured } from "../downloadSourceService.ts";
@@ -920,11 +921,15 @@ export async function reorderStaticPlaylistTracks(playlistId: string, jobIds: st
   return playlist;
 }
 
-async function enqueueReplacementSearch(jobId: string) {
+async function enqueueReplacementSearch(jobId: string, replacementId?: string) {
   const replacementJobId = downloadTracker.addReplacementSearchJob(
     await withCompilationCredit(jobId),
   );
   if (!replacementJobId) return { alreadyProcessing: true as const };
+  const sourceJob = replacementId ? downloadTracker.getJob(jobId) : null;
+  if (replacementId && sourceJob) {
+    await beginReplacement(replacementId, sourceJob, replacementJobId);
+  }
   if (!downloadTracker.enqueueDownloadPipeline(replacementJobId)) {
     const replacementJob = downloadTracker.getJob(replacementJobId);
     if (replacementJob) {
@@ -1055,6 +1060,22 @@ async function researchLibraryTrack({ trackId, albumId }: OperationPayload = {})
   return "replacementSearch" in outcome ? { ...outcome, trackId: Number(trackId) } : outcome;
 }
 
+// LOCAL PATCH (another copy): the replacement search of a person who said what is wrong.
+async function replaceSong({ replacementId, jobId }: OperationPayload = {}) {
+  const id = String(replacementId || "");
+  if (!isReplacementOpen(id)) return { alreadyProcessing: true as const };
+  try {
+    const outcome = await enqueueReplacementSearch(String(jobId || ""), id);
+    if (!("replacementSearch" in outcome)) {
+      failReplacement(id, "The search could not be started");
+    }
+    return outcome;
+  } catch (error) {
+    failReplacement(id, "The search could not be started");
+    throw error;
+  }
+}
+
 async function deleteStaticPlaylist({ playlistId, dropFiles }: OperationPayload = {}) {
   const safePlaylistId = String(playlistId || "").trim();
   const playlist = flowPlaylistConfig.getStaticPlaylist(safePlaylistId);
@@ -1103,6 +1124,8 @@ const lockedPlaylistOperationHandlers = {
     researchLibraryAlbum(payload.albumId),
   "library-track-research": (payload: v.InferOutput<typeof playlistOperationSchema>) =>
     researchLibraryTrack(payload),
+  "song-replacement": (payload: v.InferOutput<typeof playlistOperationSchema>) =>
+    replaceSong(payload),
   "research-missing": (payload: v.InferOutput<typeof playlistOperationSchema>) =>
     downloadWorker.researchMissingTracks(unknownList(payload.playlistIds).map(String)),
   "static-playlist-delete": (payload: v.InferOutput<typeof playlistOperationSchema>) =>

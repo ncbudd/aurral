@@ -68,6 +68,7 @@ import { removeLegacyDeemixDownload } from "./deemixSource.ts";
 import { recordTrackJobFailed, recordTrackJobWaiting } from "./aurralHistoryService.ts";
 import { SourceBusyError, type DownloadSource } from "./download/downloadSource.ts";
 import { finalizeQualityUpgradeFailure } from "./qualityUpgradeOutcome.ts";
+import { isReplacementRequest } from "./songReplacement.ts";
 import { fillJobFromLibrary } from "./downloadJobs/fileReuse.ts";
 
 // Runs one step of a download job: it picks the next enabled source in
@@ -419,8 +420,12 @@ export function countSourceJobs(source: string, exceptJobId: string | null = nul
 // limits, so bulk work waiting for a source cannot keep it waiting too.
 export const USER_REQUEST_EXTRA_ROOM = 2;
 
+const isPersonsRequest = (jobId: string | null | undefined) =>
+  Boolean(jobId && downloadTracker.isUserRequest(downloadTracker.getJob(jobId))) ||
+  isReplacementRequest(jobId);
+
 function sourceHasRoom(source: string, jobId: string | null | undefined) {
-  const person = Boolean(jobId && downloadTracker.isUserRequest(downloadTracker.getJob(jobId)));
+  const person = isPersonsRequest(jobId);
   if (source === "slskd" && !person && isSlskdBulkPaused()) return false;
   const extra = person ? USER_REQUEST_EXTRA_ROOM : 0;
   if (source === "slskd" && countSlskdSearches(jobId ?? null) >= slskdSearchLimit() + extra)

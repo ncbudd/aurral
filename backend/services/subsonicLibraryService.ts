@@ -3485,4 +3485,10 @@ export async function resolvePlaylistArtwork(value: string, user: SubsonicUser) 
   return artwork && { ...artwork, versioned: Boolean(target) };
 }
 
+export function songIdOfTrack(trackId: number) {
+  const library = getLibraryForTrackIds({ ids: [trackId], source: "all", availableOnly: false });
+  const key = library.tracks.find((track) => track.id === trackId)?.identityKey;
+  return key ? idFor("song", key) : null;
+}
+
 export { idFor, parseId };

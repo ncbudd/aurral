@@ -32,6 +32,18 @@ import {
   validateDownloadedTrackFile,
 } from "./trackMatching/index.ts";
 import { resolveDownloadRoot } from "./downloadPaths.ts";
+import {
+  isReplacementRequest,
+  replacementListingRules,
+  withReplacementCheck,
+} from "./songReplacement.ts";
+import {
+  WAITED_QUEUE_MS,
+  askSourceAgainLater,
+  mayLeaveSource,
+  measurePace,
+  type TransferPace,
+} from "./waitedTransfer.ts";
 import { getPathMappings, resolveLocalPath } from "./pathMappings.ts";
 import {
   buildSlskdRankingHistoryOptions,
@@ -109,6 +121,7 @@ type SlskdCandidate = {
   releaseVerified?: boolean;
   evaluation?: { decision?: string | null };
   candidate?: unknown;
+  cameBack?: boolean;
 };
 
 type SlskdPayload = PipelineStep & {
@@ -133,6 +146,8 @@ type SlskdPayload = PipelineStep & {
   lastProgress?: string | null;
   lastProgressAt?: number | null;
   tailSince?: number | null;
+  waitedFor?: boolean;
+  pace?: TransferPace | null;
   deadlineAt?: number | null;
   sweptTransfers?: SlskdTransfer[] | null;
   batch?: SlskdBatch | null;
@@ -183,6 +198,7 @@ type SlskdSearchOptions = ReturnType<typeof buildSlskdRankingHistoryOptions> & {
   currentTier: string | null | undefined;
   upgrade: boolean;
   albumJobs: SlskdJob[] | null;
+  replacement: ReturnType<typeof replacementListingRules>;
   manifest: Awaited<ReturnType<typeof attemptRelease>>;
 };
 
@@ -227,6 +243,7 @@ const TRANSFER_RESET = Object.freeze({
   lastProgressAt: null,
   progress: null,
   tailSince: null,
+  pace: null,
   deadlineAt: null,
   sweptTransfers: null,
 });
@@ -353,6 +370,13 @@ function isDeniedSoulseekFile(
   return deniedSourceKeys?.has(`${user}\0${file}`) === true;
 }
 
+// A file that was turned down before, or that has the fault a person reported.
+const isUnwantedSoulseekFile = (
+  raw: SoulseekSearchItem,
+  options: Partial<Pick<SlskdSearchOptions, "deniedSourceKeys" | "replacement">>,
+) =>
+  isDeniedSoulseekFile(raw, options.deniedSourceKeys) || options.replacement?.refuses(raw) === true;
+
 function selectAlbumFolders(
   aggregated: SoulseekSearchItem[],
   searchOptions: Partial<SlskdSearchOptions> & Pick<SlskdSearchOptions, "albumJobs">,
@@ -436,8 +460,7 @@ export function hasSlskdSearchCandidates(
   return hasSoulseekMatches(
     listing,
     soulseekEntries(aggregated, listing, { ...searchOptions, plausibleOnly: true }),
-    (raw) =>
-      rankQuality(raw) !== null && !isDeniedSoulseekFile(raw, searchOptions.deniedSourceKeys),
+    (raw) => rankQuality(raw) !== null && !isUnwantedSoulseekFile(raw, searchOptions),
     MIN_SEARCH_CANDIDATES,
   );
 }
@@ -1483,6 +1506,7 @@ async function prepareSlskdSearchContext(payload: SlskdPayload, job: SlskdJob) {
     currentTier,
     upgrade: payload.upgrade === true,
     albumJobs,
+    replacement: albumJobs ? null : replacementListingRules(job),
     manifest: release,
   };
   return {
@@ -1538,6 +1562,7 @@ type RankedTrackItem = {
   entry: UsableTrackEntry;
   tierRank: number;
   decisionRank: number;
+  preferred: boolean;
   queuePenalty: number;
   key: string;
 };
@@ -1570,6 +1595,7 @@ function rankTrackCandidatePool(pool: RankedTrackItem[], releaseCopies: Readonly
     .sort(
       (left, right) =>
         left.decisionRank - right.decisionRank ||
+        Number(right.preferred) - Number(left.preferred) ||
         left.tierRank - right.tierRank ||
         Number(releaseCopies.has(right.key)) - Number(releaseCopies.has(left.key)) ||
         left.entry.distance - right.entry.distance ||
@@ -1611,11 +1637,12 @@ async function finalizeTrackSearchStep(params: {
     const tierRank = rankQuality(raw);
     if (tierRank === null) continue;
     eligibleCount++;
-    if (deniedSourceKeys.size && isDeniedSoulseekFile(raw, deniedSourceKeys)) continue;
+    if (isUnwantedSoulseekFile(raw, searchOptions)) continue;
     pool.push({
       entry,
       tierRank,
       decisionRank: DECISION_RANK[entry.decision],
+      preferred: searchOptions.replacement?.prefers(raw) === true,
       queuePenalty: searchOptions.getUserQueuePenalty(raw.user),
       key: `${raw.user}\0${raw.file}`,
     });
@@ -1643,8 +1670,8 @@ async function finalizeTrackSearchStep(params: {
           "No suitable slskd search results",
           evaluation,
           resolvedTrack.durationMs,
-          deniedSourceKeys.size > 0
-            ? (entry) => !isDeniedSoulseekFile(entry.candidate.raw, deniedSourceKeys)
+          deniedSourceKeys.size > 0 || searchOptions.replacement
+            ? (entry) => !isUnwantedSoulseekFile(entry.candidate.raw, searchOptions)
             : undefined,
         ),
       {
@@ -1932,6 +1959,9 @@ async function handleSingleTrackDownload(
     legacyTransfer: result.transferId ? { id: result.transferId, username: result.username } : null,
     candidate,
     candidateIndex: index,
+    waitedFor:
+      downloadTracker.isDirectRequest(downloadTracker.getJob(job.id)) ||
+      isReplacementRequest(job.id),
     eventOffset,
     deadlineAt: null,
     pollAttempts: 0,
@@ -1995,6 +2025,22 @@ function isQueuedUntouched(transfer: SlskdTransfer) {
   return /queued/i.test(readTransferState(transfer)) && !Number(transfer.bytesTransferred);
 }
 
+// LOCAL PATCH (slow sources): somebody waits, and another source has the same quality.
+function waitedWindow(
+  payload: SlskdPayload,
+  transfer: SlskdTransfer | null | undefined,
+  now: number,
+) {
+  if (payload.albumGrab === true || !mayLeaveSource(payload)) {
+    return { mayLeave: false, queueLimit: QUEUED_TRANSFER_MS, pace: null, slow: false };
+  }
+  return {
+    mayLeave: true,
+    queueLimit: WAITED_QUEUE_MS,
+    ...measurePace(payload.pace, transfer, now),
+  };
+}
+
 // What a poll decides from the transfers it sees: the progress it records,
 // the album's tail, and the first moment a window runs out. A parked poll and
 // the poll that runs in its place both read it.
@@ -2010,19 +2056,22 @@ function transferWindow(payload: SlskdPayload, transfers: (SlskdTransfer | null)
   const queued =
     transfers.every((transfer) => transfer && isQueuedUntouched(transfer)) &&
     (album || hasNextCandidate(payload));
+  const waited = waitedWindow(payload, transfers[0], now);
   const tailWindow = album ? albumTailWindow(transfers) : null;
   const tailSince = tailWindow ? Number(payload.tailSince) || now : null;
   const deadline = Math.min(
     progress.lastProgressAt + STALLED_TRANSFER_MS,
-    queued ? progress.lastProgressAt + QUEUED_TRANSFER_MS : Infinity,
+    queued ? progress.lastProgressAt + waited.queueLimit : Infinity,
     tailSince && tailWindow ? tailSince + tailWindow : Infinity,
   );
   return {
     progress,
     percent: transferPercent(transfers),
     tailSince,
+    pace: waited.pace,
+    leaveForNow: waited.mayLeave && !progress.stalled,
     deadline,
-    timedOut: now > deadline,
+    timedOut: waited.slow || now > deadline,
   };
 }
 
@@ -2082,6 +2131,7 @@ export type SlskdSweepObservation =
         lastProgressAt: number;
         progress: number | null;
         tailSince: number | null;
+        pace: TransferPace | null;
       };
       runAt: number;
     }
@@ -2114,6 +2164,7 @@ export function observeSlskdPoll(
       lastProgressAt: window.progress.lastProgressAt,
       progress: window.percent,
       tailSince: window.tailSince,
+      pace: window.pace,
     },
     runAt: window.deadline + 1,
   };
@@ -2133,10 +2184,11 @@ export function slskdPollDeadline(payload: SlskdPayload, now = Date.now()) {
   if (stored > now) return stored;
   const progressAt = Number(payload.lastProgressAt) || now;
   const early = payload.albumGrab === true || hasNextCandidate(payload);
+  const queueLimit = mayLeaveSource(payload) ? WAITED_QUEUE_MS : QUEUED_TRANSFER_MS;
   const deadline =
     Math.min(
       progressAt + STALLED_TRANSFER_MS,
-      early ? progressAt + QUEUED_TRANSFER_MS : Infinity,
+      early ? progressAt + queueLimit : Infinity,
       Number(payload.tailSince) ? Number(payload.tailSince) + QUEUED_TRANSFER_MS : Infinity,
     ) + 1;
   return deadline > now ? deadline : now + POLL_DELAY_SECONDS * 1000;
@@ -2279,11 +2331,21 @@ async function handleFailedLegacyTransfer(
   return nextPayload ?? helpers.failOrTryNextSource(basePayload, job, reason);
 }
 
+function describeTransferTimeout(
+  transfer: SlskdTransfer | null,
+  window: ReturnType<typeof transferWindow>,
+) {
+  if (window.progress.stalled) return "slskd transfer stalled";
+  return Number(transfer?.bytesTransferred) > 0
+    ? "slskd transfer was slow while somebody waits for the song"
+    : "slskd transfer stayed in the uploader's queue";
+}
+
 async function handleStalledLegacyTransfer(
   basePayload: SlskdPayload,
   job: SlskdJob,
   transfer: SlskdTransfer | null,
-  stalled: boolean,
+  window: ReturnType<typeof transferWindow>,
   helpers: SlskdHelpers,
 ) {
   const transferCleaned = await cleanupTransferForPayload(
@@ -2296,7 +2358,7 @@ async function handleStalledLegacyTransfer(
     job,
     basePayload,
     "transfer_timeout",
-    stalled ? "slskd transfer stalled" : "slskd transfer stayed in the uploader's queue",
+    describeTransferTimeout(transfer, window),
     {
       transfer,
       transferId: basePayload.legacyTransfer?.id,
@@ -2304,7 +2366,10 @@ async function handleStalledLegacyTransfer(
     },
   );
   if (hasNextCandidate(basePayload)) {
-    return buildNextCandidatePayload(basePayload, TRANSFER_RESET);
+    return buildNextCandidatePayload(
+      window.leaveForNow ? askSourceAgainLater(basePayload) : basePayload,
+      TRANSFER_RESET,
+    );
   }
   return helpers.failOrTryNextSource(basePayload, job, "slskd transfer stalled");
 }
@@ -2346,8 +2411,7 @@ function waitForSingleTransfer(
   helpers: SlskdHelpers,
 ) {
   const window = transferWindow(base, [transfer], Date.now());
-  if (window.timedOut)
-    return handleStalledLegacyTransfer(base, job, transfer, window.progress.stalled, helpers);
+  if (window.timedOut) return handleStalledLegacyTransfer(base, job, transfer, window, helpers);
   return {
     ...base,
     phase: "poll",
@@ -2355,6 +2419,7 @@ function waitForSingleTransfer(
     lastProgress: window.progress.lastProgress,
     lastProgressAt: window.progress.lastProgressAt,
     progress: window.percent,
+    pace: window.pace,
     deadlineAt: window.deadline + 1,
   };
 }
@@ -2772,7 +2837,10 @@ async function buildFinalizeValidation(
       manualSelection: payload.manualSelection === true,
     },
   });
-  return { resolvedTrack, validation };
+  return {
+    resolvedTrack,
+    validation: await withReplacementCheck(validation, job.id, sourcePath),
+  };
 }
 
 async function handleSingleTrackFinalize(
