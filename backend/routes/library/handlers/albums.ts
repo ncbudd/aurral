@@ -44,6 +44,7 @@ const requestInput = v.object({
   artistMbid: v.optional(v.nullable(v.string())),
   artistName: v.optional(v.nullable(v.string())),
   releaseMbid: v.optional(v.nullable(v.pipe(v.string(), v.regex(UUID_REGEX)))),
+  onlyMissing: v.optional(v.boolean()),
 });
 
 const editionInput = v.object({ releaseMbid: v.pipe(v.string(), v.regex(UUID_REGEX)) });
@@ -328,7 +329,8 @@ export default new Hono<AppEnv>()
     async (c) => {
       const user = c.var.user;
       try {
-        const { albumMbid, albumName, artistMbid, artistName, releaseMbid } = c.req.valid("json");
+        const { albumMbid, albumName, artistMbid, artistName, releaseMbid, onlyMissing } =
+          c.req.valid("json");
         if (!albumMbid || !albumName || !artistMbid || !artistName) {
           return c.json(
             { error: "albumMbid, albumName, artistMbid, and artistName are required" },
@@ -343,6 +345,7 @@ export default new Hono<AppEnv>()
           artistMbid,
           releaseMbid,
           user,
+          onlyMissing,
         });
         recordAlbumRequestHistory(result, { albumName, artistName, artistMbid }, user);
         return c.json({ ...result, queued: result.jobIds.length > 0 }, 201);

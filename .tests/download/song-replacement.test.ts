@@ -51,6 +51,7 @@ const [
   { default: libraryRoutes },
   { resolveDownloadRoot },
   { unmatchedReleaseTracks },
+  { resetFlowBlocklistCache },
 ] = await setupIsolatedBackend(
   "song-replacement",
   () => import("../../backend/config/db-sqlite.ts"),
@@ -64,6 +65,7 @@ const [
   () => import("../../backend/routes/library/index.ts"),
   () => import("../../backend/services/downloadPaths.ts"),
   () => import("../../backend/services/albumMissingTracks.ts"),
+  () => import("../../backend/services/flows/contentBlocklist.ts"),
 );
 
 const SONG_ID = `song:${encodeURIComponent("recording:song")}`;
@@ -327,6 +329,36 @@ test("an album lists the songs of its release that are not in the Library", asyn
   });
   assert.deepEqual(await missing("album:unknown"), { known: false });
   assert.deepEqual(await missing("nonsense"), { known: false });
+});
+
+test("songs that were removed on purpose are not missing from their album", async () => {
+  await librarySong();
+  const missing = async () =>
+    (await app.request(`/library/albums/missing?albumId=${encodeURIComponent(ALBUM_ID)}`)).json();
+  releases.set("album", [
+    { recordingId: "another-recording", title: "Song", trackNumber: 1 },
+    { recordingId: "recording-2", title: "Second Song", trackNumber: 2 },
+    { recordingId: "recording-3", title: "Unwanted Song", trackNumber: 3 },
+  ]);
+  const list = path.join(state.dataDir, "blocklist.txt");
+  await writeFile(list, "track\tThe Band\tUnwanted Song\n");
+  process.env.AURRAL_FLOW_BLOCKLIST = list;
+  resetFlowBlocklistCache();
+  try {
+    const some = await missing();
+    assert.deepEqual(
+      some.missing.map((track: { title: string }) => track.title),
+      ["Second Song"],
+    );
+    assert.deepEqual([some.owned, some.total, some.complete], [1, 2, false]);
+    await writeFile(list, "artist\tThe Band\n");
+    resetFlowBlocklistCache();
+    const none = await missing();
+    assert.deepEqual([none.missing, none.total, none.complete], [[], 1, true]);
+  } finally {
+    delete process.env.AURRAL_FLOW_BLOCKLIST;
+    resetFlowBlocklistCache();
+  }
 });
 
 test("a song that is on the release twice is missing once when one copy is there", () => {

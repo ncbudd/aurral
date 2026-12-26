@@ -72,6 +72,8 @@ export type AlbumAddOptions = {
   requestGroupId?: string | null;
   trackIds?: number[];
   skipCancelledTracks?: boolean;
+  // LOCAL PATCH (missing songs): only the album's gaps are wanted, not songs removed on purpose.
+  skipRemovedTracks?: boolean;
   edition?: string | null;
   releaseMbid?: string | null;
   cause?: JobCause;

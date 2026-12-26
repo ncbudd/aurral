@@ -24,6 +24,7 @@ const [
   { systemTaskSchema },
   { processSystemTask },
   { scanMusicRoot },
+  { addMonitoringExclusion },
 ] = await setupIsolatedBackend(
   "aurral-missing-track-search",
   () => import("../../backend/config/db-sqlite.ts"),
@@ -40,6 +41,7 @@ const [
   () => import("../../backend/services/jobs/systemTasks.ts"),
   () => import("../../backend/services/systemTaskWorker.ts"),
   () => import("../../backend/services/libraryFileScanner.ts"),
+  () => import("../../backend/services/monitoringStore.ts"),
 );
 
 const HOUR_MS = 60 * 60 * 1000;
@@ -342,6 +344,33 @@ test("repeated searches of an album keep one Activity entry", () => {
   const entries = albumActivity(album.id);
   assert.equal(entries.length, 1);
   assert.equal(requireFixture(entries[0]).metadata!.queuedTrackCount, 1);
+});
+
+test("filling an album's gaps leaves out a deleted song, asking for the album does not", async () => {
+  const { artist, album, albumMbid, tracks } = createAlbum({
+    tracks: ["available", "missing", "missing"],
+  });
+  addMonitoringExclusion({
+    kind: "track",
+    mbid: tracks[2]!.mbid,
+    artistMbid: artist.mbid,
+    artistName: artist.name,
+    title: tracks[2]!.title,
+  });
+  const queued = () => albumJobs(albumMbid).map((job) => job.trackName);
+
+  await libraryManager.searchAlbumMissingTracks(album.id);
+  assert.deepEqual(queued(), ["Track 2"]);
+  const rest = await libraryManager.addAlbum(artist.id, albumMbid!, album.title, {
+    skipRemovedTracks: true,
+  });
+  assert.ok(!("error" in rest));
+  assert.equal(rest.missingTrackCount, 1);
+  assert.deepEqual(queued(), ["Track 2"]);
+
+  const whole = await libraryManager.addAlbum(artist.id, albumMbid!, album.title);
+  assert.ok(!("error" in whole));
+  assert.deepEqual(queued().sort(), ["Track 2", "Track 3"]);
 });
 
 test("an album searched within the interval waits while an older search is due", async () => {

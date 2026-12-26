@@ -56,6 +56,7 @@ import {
 import { listsEveryTrack } from "../providers/metadataRanking.ts";
 import { scheduleReleaseMetadataRefresh } from "../releaseMetadataSync.ts";
 import { chooseLibraryRelease, chooseRequestedRelease } from "../releaseResolver.ts";
+import { createRemovedSongCheck } from "../removedSongs.ts";
 import { isSilenceTrack, isUnknownTitle } from "../trackMatching/titleText.ts";
 import {
   albumEditionForArtist,
@@ -707,6 +708,30 @@ function createFinishContext(
   };
 }
 
+// LOCAL PATCH (missing songs): a person who asks for an album gets all of it. Filling
+// its gaps, on request or by itself, leaves out the songs that were removed on purpose.
+function removedTrackCheck(
+  album: LibraryAlbumRecord,
+  artist: LibraryArtistRecord | undefined,
+  options: AlbumAddOptions,
+  guard: MonitoredAcquireGuard | null,
+): (track: LibraryTrackRecord) => boolean {
+  const cause = options.cause?.kind;
+  const fillsGaps =
+    options.skipRemovedTracks === true ||
+    cause === "missing" ||
+    cause === "monitoring" ||
+    Boolean(guard?.monitoringToken);
+  if (!fillsGaps) return () => false;
+  const isRemoved = createRemovedSongCheck({
+    artistMbid: artist?.mbid,
+    artistName: artist?.name || album.albumArtist,
+    albumName: album.title,
+  });
+  return (track) =>
+    isRemoved({ mbid: track.mbid, title: track.title, artistNames: [track.artistName] });
+}
+
 async function finishAlbumInternal(
   albumReference: string | number,
   options: AlbumAddOptions,
@@ -721,12 +746,14 @@ async function finishAlbumInternal(
   const albumTracks = library.tracks.filter((track) => album.trackIds.includes(track.id));
   const jobs = createAlbumJobsView(album, artist?.name || album.albumArtist);
   const requestedTrackIds = options.trackIds ? new Set(options.trackIds.map(Number)) : null;
+  const isRemoved = removedTrackCheck(album, artist, options, guard);
   const missingTracks = albumTracks.filter(
     (track) =>
       !track.available &&
       track.monitored &&
       !isUnknownTitle(track.title) &&
-      (!requestedTrackIds || requestedTrackIds.has(track.id)),
+      (!requestedTrackIds || requestedTrackIds.has(track.id)) &&
+      !isRemoved(track),
   );
   const sourceConfigured = isAnyDownloadSourceConfigured();
   const finishedFiles =
@@ -1426,6 +1453,8 @@ export type RequestAlbumFromSearchInput = {
   releaseMbid?: string | null;
   user?: LibraryUser;
   cause?: JobCause;
+  // LOCAL PATCH (missing songs): "Get the rest" of an album, see AlbumAddOptions.
+  onlyMissing?: boolean;
   // LOCAL PATCH (song first): the album of a song someone asked for. That request was
   // allowed already, so it may list a new artist. Set by the server only, never from input.
   followsSongRequest?: boolean;
@@ -1517,6 +1546,7 @@ export async function requestAlbumFromSearch(
     user,
     releaseMbid: input.releaseMbid ?? null,
     ...(input.cause && { cause: input.cause }),
+    ...(input.onlyMissing === true && { skipRemovedTracks: true }),
   });
   throwLibraryError(album);
   return {

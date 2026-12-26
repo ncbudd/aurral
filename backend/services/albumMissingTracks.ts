@@ -1,13 +1,15 @@
 import { getLibraryForAlbumReferences } from "./libraryQueryService.ts";
 import { getAlbumTracksByAlbumMbid } from "./providers/metadataProvider.ts";
 import { chooseAlbumEdition } from "./releaseResolver.ts";
+import { createRemovedSongCheck } from "./removedSongs.ts";
 import { parseId } from "./subsonicLibraryService.ts";
 import { isSameSongTitle } from "./trackMatching/titleText.ts";
 
 // LOCAL PATCH (missing songs): which songs of an album the Library does not
 // have, for the album page of a phone that only sees the songs it can play.
 // The list is the edition Aurral's own album page shows and an album request
-// downloads, so "Get the rest" brings exactly these songs.
+// downloads, so "Get the rest" brings exactly these songs. Songs that are gone
+// on purpose are not missing, and that request leaves them out too.
 
 type ReleaseTrack = Awaited<ReturnType<typeof getAlbumTracksByAlbumMbid>>[number];
 type OwnedTrack = { mbid?: string | null; title?: string | null };
@@ -72,15 +74,24 @@ export async function readMissingAlbumTracks(albumId: string) {
     chooseRelease: (group) => chooseAlbumEdition(group, undefined),
   });
   if (!release.length) return unknown;
-  const missing = unmatchedReleaseTracks(release, owned);
-  const matched = release.length - missing.length;
+  const unmatched = unmatchedReleaseTracks(release, owned);
+  const matched = release.length - unmatched.length;
   // Most of the album's own songs are not on that list: it is another album's list.
   if (matched * 2 < owned.length) return unknown;
+  const isRemoved = createRemovedSongCheck(names);
+  const missing = unmatched.filter(
+    (track) =>
+      !isRemoved({
+        mbid: mbidOf(track.recordingId || track.id),
+        title: track.title,
+        artistNames: track.credits?.map((credit) => credit.name),
+      }),
+  );
   return {
     known: true as const,
     complete: missing.length === 0,
     ...names,
-    total: release.length,
+    total: matched + missing.length,
     owned: matched,
     missing: missing.map(missingTrack),
   };
