@@ -6,6 +6,7 @@ import artwork from "./handlers/artwork.ts";
 import downloads from "./handlers/downloads.ts";
 import files from "./handlers/files.ts";
 import libraryIndex from "./handlers/libraryIndex.ts";
+import listening from "./handlers/listening.ts";
 import matches from "./handlers/matches.ts";
 import misc from "./handlers/misc.ts";
 import monitoring from "./handlers/monitoring.ts";
@@ -16,6 +17,7 @@ import tracks from "./handlers/tracks.ts";
 export default new Hono<AppEnv>()
   .route("/", libraryIndex)
   .route("/", replacements)
+  .route("/", listening)
   .route("/", artwork)
   .route("/", artists)
   .route("/", matches)
