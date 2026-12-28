@@ -49,6 +49,7 @@ import type { LibraryScanRequest } from "./libraryScanRequest.ts";
 import { musicbrainzGetArtistNameByMbid } from "./apiClients/index.ts";
 import { musicbrainzFindTrackReleaseGroup } from "./apiClients/musicbrainz.ts";
 import { matchLibraryArtist } from "./artistMatch.ts";
+import { checkLibraryArtistNames } from "./artistNameCheck.ts";
 import { logger } from "./logger.ts";
 import { untrackedLibraryScan, type LibraryScanProgressTracker } from "./libraryScanProgress.ts";
 import { createLibraryScanExclusion, readOnlyFolderPaths, isPathWithin } from "./libraryFolders.ts";
@@ -792,6 +793,13 @@ async function reconcileScannedLibrary(ctx: ResolvedScanContext) {
   if (
     (!ctx.targeted || ctx.localPaths.length > 0) &&
     (await canonicalizeArtistNames(ctx.jobMetadataByPath, localPaths))
+  ) {
+    metadataChanged = true;
+  }
+  if (
+    await checkLibraryArtistNames(ctx.targeted ? ctx.changedFiles : null, {
+      newFilesWait: ctx.newFilesWait,
+    })
   ) {
     metadataChanged = true;
   }

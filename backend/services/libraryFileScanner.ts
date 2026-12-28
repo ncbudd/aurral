@@ -239,12 +239,21 @@ const UNKNOWN_ARTIST_TAG = /^unknown(?:\s+artist)?$/i;
 const UNKNOWN_ALBUM_TAG = /^unknown(?:\s+album)?$/i;
 const URL_TAG = /^(?:https?:\/\/|www\.)/i;
 const YEAR_TAG = /^(?:19|20)\d{2}$/;
+const POSITION_TAG = /^\d{1,2}$/;
 
 function finiteNumeric(value: unknown, { scale = 1, round = false } = {}) {
   const num = Number(value);
   if (!Number.isFinite(num)) return null;
   const scaled = num * scale;
   return round ? Math.round(scaled) : scaled;
+}
+
+// A release year, or a track number an uploader's tool wrote as the album
+// artist, which would split the album into one artist per song. Artists such as
+// 311 have three digits, and a number stays when the song's artist carries it.
+function isNumberForAlbumArtist(value: string, alternateArtist: string, releaseYear: string) {
+  if (!alternateArtist || alternateArtist.includes(value)) return false;
+  return POSITION_TAG.test(value) || (YEAR_TAG.test(value) && value === releaseYear);
 }
 
 function resolveTaggedAlbumArtist(
@@ -256,13 +265,10 @@ function resolveTaggedAlbumArtist(
     tagValues(common.albumArtist)[0] || tagValues(common.albumArtists)[0] || "";
   if (!rawAlbumArtist || UNKNOWN_ARTIST_TAG.test(rawAlbumArtist)) return "";
   if (common.mbAlbumArtistId) return rawAlbumArtist;
-  const isUrl = URL_TAG.test(rawAlbumArtist);
-  const isBareYear =
-    Boolean(alternateArtist) &&
-    YEAR_TAG.test(rawAlbumArtist) &&
-    rawAlbumArtist === releaseYear &&
-    !alternateArtist.includes(rawAlbumArtist);
-  return isUrl || isBareYear ? "" : rawAlbumArtist;
+  return URL_TAG.test(rawAlbumArtist) ||
+    isNumberForAlbumArtist(rawAlbumArtist, alternateArtist, releaseYear)
+    ? ""
+    : rawAlbumArtist;
 }
 
 function resolveArtistMbidsFromTags(common: Partial<ICommonTagsResult>, taggedAlbumArtist: string) {
